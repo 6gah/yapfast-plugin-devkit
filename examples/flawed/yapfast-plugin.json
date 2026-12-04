@@ -1,0 +1,15 @@
+{
+  "api": 1,
+  "id": "io.github.example.flawed",
+  "name": "Flawed",
+  "version": "0.1.0",
+  "description": "A seamless, effortless way to copy things",
+  "wasm": "plugin.wasm",
+  "activation": {"on": ["menu"]},
+  "permissions": {"capabilities": []},
+  "menus": [{"target": "message", "label": "Copy Message Link", "action": "copy"}],
+  "settings": [
+    {"key": "Engine", "type": "select", "label": "Search Engine", "default": "a",
+     "options": [{"value": "a", "label": "Search the whole web with the default engine"}]}
+  ]
+}

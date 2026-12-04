@@ -1,0 +1,6 @@
+# For `yplug watch examples/greeter examples/greeter/yplug.shots.yml`: every save rebuilds the module, reloads it in
+# the open window, replays the steps up to the last `shot:` and rewrites the pictures.
+room: general
+steps:
+  - command: {name: hello, args: "name=Ada"}
+  - shot: hello

@@ -1,0 +1,28 @@
+# Copy to ./devkit.conf (next to where you work), or ~/.config/yapfast-plugin-devkit/devkit.conf. Every key is optional.
+# KEY=VALUE, no spaces around =. $HOME and ~ are expanded. An environment variable of the same name wins.
+
+# The Yapfast checkout the sandbox is built from (`yplug setup` fetches the pinned base here and patches it).
+# To use a checkout you already have: `yplug setup --tree /path/to/it`.
+#YAPFAST_DIR=$HOME/yapfast-sandbox
+
+# Sandbox binaries, wasm build caches, run output.
+#DEVKIT_STATE=$HOME/.local/share/yapfast-plugin-devkit
+
+# Cargo target dir for building the sandbox. Plan on about 20 GB.
+#YAPFAST_TARGET_DIR=$HOME/.local/share/yapfast-plugin-devkit/target
+
+# How cargo is run for the Yapfast tree. Default: `nix develop path:./nix --command cargo` when nix is installed and the
+# tree has nix/, else plain `cargo`. {tree} and {target} are filled in. Cap the build's memory if your PC is small:
+#CARGO_WRAPPER=systemd-run --user --scope -p MemoryMax=10G -- cargo
+
+# Where `yplug all` and `yport-lint --all` look for plugin folders when you give none.
+#PLUGIN_DIR=$HOME/my-plugins
+
+# Replaces the built-in wasm build. Runs in the plugin folder and must leave the file the manifest names.
+#PLUGIN_BUILD_CMD=sh build.sh
+
+# Pictures for the fake accounts' avatars, banners and embeds (optional; without it they are blank).
+#FIXTURE_ASSETS=$HOME/fixture-assets
+
+# Clones of Vencord/, Equicord/ and BetterDiscord/*.plugin.js, for yport-parity to look originals up by name.
+#ORIGINALS_DIR=$HOME/originals

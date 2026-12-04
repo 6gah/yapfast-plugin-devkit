@@ -1,0 +1,98 @@
+# Weekly: does the sandbox patch still apply to desu's newest feat/plugins, and does the sandbox still run a plugin?
+# On a failure it opens an issue (or adds a comment to the one that is already open).
+#
+# NOT RUN YET. Written without a runner to test it on; the first run is the test. The first job is cheap (a shallow
+# fetch and `git apply --check`). The second builds Yapfast's test binary, which is big: it frees disk first and may
+# need a larger runner.
+name: pin check
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"   # Mondays 05:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  DESU_URL: https://github.com/blockgameentity/yapfast.git
+  DESU_REF: feat/plugins
+
+jobs:
+  patch-applies:
+    name: the patch applies to the newest feat/plugins
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: try the patch on a fresh shallow clone
+        run: scripts/pinned-tree.sh --ref "$DESU_URL" "$DESU_REF" "$RUNNER_TEMP/yapfast" 2>&1 | tee "$RUNNER_TEMP/patch.log"
+      - name: the pin itself still applies
+        run: scripts/pinned-tree.sh "$RUNNER_TEMP/yapfast-pin" 2>&1 | tee -a "$RUNNER_TEMP/patch.log"
+      - name: open or update the issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          body="The weekly pin check failed at the patch step.
+
+          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          \`\`\`
+          $(tail -25 "$RUNNER_TEMP/patch.log" 2>/dev/null)
+          \`\`\`
+
+          See docs/patch-maintenance.md for how to rebase patches/*.patch."
+          n=$(gh issue list --state open --label pin-check --json number --jq '.[0].number' || true)
+          if [ -n "$n" ]; then gh issue comment "$n" --body "$body"
+          else gh issue create --title "pin check: the sandbox patch no longer applies" --label pin-check --body "$body" \
+            || gh issue create --title "pin check: the sandbox patch no longer applies" --body "$body"; fi
+
+  sandbox-smoke:
+    name: the sandbox builds and runs the example plugin
+    needs: patch-applies
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: free disk (the test binary's target dir is about 20 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: experimental-features = nix-command flakes
+      - name: rust and the wasm target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add wasm32-unknown-unknown
+      - name: python deps for yplug
+        run: python3 -m pip install --user pyyaml numpy pillow
+      - name: fetch the newest feat/plugins, patch it, build the sandbox
+        env:
+          DEVKIT_STATE: ${{ runner.temp }}/devkit-state
+          YAPFAST_DIR: ${{ runner.temp }}/yapfast
+        run: bin/yplug setup --ref "$DESU_URL" "$DESU_REF"
+      - name: run the example plugin through the sandbox
+        env:
+          DEVKIT_STATE: ${{ runner.temp }}/devkit-state
+        run: |
+          bin/yplug build examples/greeter
+          bin/yplug check examples/greeter examples/greeter/yplug.yml --no-build
+          bin/yplug check examples/greeter --no-build
+          bin/yport-check --static examples/greeter
+      - name: open or update the issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          body="The weekly pin check failed in the sandbox build or the example run.
+
+          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          The newest feat/plugins changed something the sandbox sources (sandbox/yplug.rs, patches/*.patch) rely on.
+          See docs/patch-maintenance.md."
+          n=$(gh issue list --state open --label pin-check --json number --jq '.[0].number' || true)
+          if [ -n "$n" ]; then gh issue comment "$n" --body "$body"
+          else gh issue create --title "pin check: the sandbox no longer runs on feat/plugins" --label pin-check --body "$body" \
+            || gh issue create --title "pin check: the sandbox no longer runs on feat/plugins" --body "$body"; fi

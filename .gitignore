@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+/devkit.conf
+/ytheme-allow.txt
+/ylint-allow.txt
+target/

@@ -1,0 +1,478 @@
+#!/usr/bin/env -S python3 -I
+"""yport-parity [--original PATH]... [--all [DIR]] [--list] [--json] [--summary] [--fetch] [PLUGIN_DIR...]
+
+Does a port keep the original's settings? Reads the original's settings straight from its source (Vencord / Equicord
+definePluginSettings, a BetterDiscord plugin's settings and defaultSettings) and diffs them against the plugin's
+yapfast-plugin.json. Which original:
+  --original PATH   a Vencord/Equicord plugin folder (or its index.ts[x]) or a BetterDiscord .plugin.js; repeat it for
+                    several. Works with any plugin folder, no port.json needed.
+  without it        port.json `original[].url` and name find the clone under ORIGINALS_DIR (devkit.conf): a folder
+                    holding clones of Vencord/, Equicord/ and BetterDiscord/*.plugin.js.
+The port.json `import` map (original key -> port key, and option value maps) is used when the plugin has one; otherwise a
+setting matches by key, then by label.
+
+Per original it reports (one line per plugin, details with --list):
+  missing   an original setting nothing in the plugin stands for (not in the manifest, and its label is not in the plugin's
+            source text either: a plugin that draws its own settings page counts as covering it, shown as "page")
+  default   a matched setting whose default differs (a slider that is 0..1 in the original and 0..100 here is compared
+            by position in its range, so a scaled port is not flagged)
+  options   a select whose option list differs: original options the plugin lacks (flagged), options it adds (counted)
+  type      the control type differs in kind (a bool became a select)
+  range     a number's min/max differs after scaling
+Not flagged: original settings marked hidden, widgets (custom components), keybinds, headings.
+Settings left out ON PURPOSE are written in port.json `differs`; this tool does not read prose, so check there.
+An import-map entry `"origKey": {"note": "why"}` (no `to`) marks one as left out on purpose: counted as "noted", not missing.
+Entry forms: "origKey": "port_key" | {"to": "port_key", "map": {"origValue": "portValue"}} | {"note": "built in: ..."}
+  | {"to": "port_key", "accept": "why"}: matched, but its default/type/options/range are not compared (differ on purpose, or the
+  original's default is built by code the reader cannot evaluate).
+--fetch: a BetterDiscord original that is not in the clones is downloaded from its GitHub link into ~/.cache/yport-parity/
+(read by the settings reader only, never run); without it such plugins say "original source not found".
+Exit: 0 always when it ran (it is a report), 2 on usage errors.
+"""
+import importlib.machinery, importlib.util, json, os, re, sys
+from pathlib import Path
+
+HOME = Path.home()
+BIN = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN.parent / "lib"))
+import devkit  # noqa: E402
+import portkit_reader as KIT  # noqa: E402
+
+_cfg = devkit.load()
+if _cfg.raw.get("ORIGINALS_DIR"):
+    KIT.set_originals(_cfg.raw["ORIGINALS_DIR"])
+SRC = KIT.SRC
+FAM = {"bool": "bool", "string": "text", "text": "text", "select": "select", "slider": "num", "number": "num", "integer": "num",
+       "list": "list", "color": "color", "colour": "color", "person": "pick", "channel": "pick", "server": "pick", "role": "pick",
+       "textarea": "text", "keybind": "key"}
+STOP = set("the a an to of for in on and or is are be as at by with your you this that it its if when only".split())
+
+
+def norm(t):
+    return re.sub(r"[^a-z0-9]+", "", str(t).lower())
+
+
+def words(t):
+    return {w for w in re.findall(r"[a-z0-9]{2,}", str(t).lower()) if w not in STOP}
+
+
+# ---- finding the original --------------------------------------------------------------------------------------------
+FETCH = {"on": False}
+CACHE = HOME / ".cache/yport-parity"
+
+
+def fetch_bd(name, url):
+    """--fetch: a BetterDiscord original that is not in the clones, from its GitHub address (blob/tree link to the
+    .plugin.js or its folder). Saved under ~/.cache/yport-parity/ (only read by the settings reader, never run)."""
+    import urllib.request
+    m = re.match(r"https://github\.com/([^/]+)/([^/]+)/(?:blob|tree)/([^/]+)/(.+)$", url or "")
+    cands = []
+    if m:
+        user, repo, ref, rel = m.groups()
+        raw = f"https://raw.githubusercontent.com/{user}/{repo}/{ref}/"
+        if rel.endswith(".plugin.js"):
+            cands.append(raw + rel)
+        else:
+            base = rel.rstrip("/").split("/")[-1]
+            cands += [raw + f"{rel.rstrip('/')}/{base}.plugin.js", raw + f"{rel.rstrip('/')}/{name}.plugin.js", raw + f"Plugins/{base}/{base}.plugin.js"]
+            cands += [raw + f"{'/'.join(rel.rstrip('/').split('/')[:-1])}/{base}.plugin.js"]
+    elif url and url.startswith("https://github.com/"):
+        user, repo = url.split("/")[3:5]
+        for ref in ("main", "master"):
+            raw = f"https://raw.githubusercontent.com/{user}/{repo}/{ref}/"
+            cands += [raw + f"{name}.plugin.js", raw + f"Plugins/{name}/{name}.plugin.js", raw + f"{name}/{name}.plugin.js"]
+    out = CACHE / "bd" / (norm(name) + ".plugin.js")
+    if out.exists() and out.stat().st_size > 200:
+        return out
+    for c in cands:
+        try:
+            data = urllib.request.urlopen(urllib.request.Request(c, headers={"User-Agent": "yport-parity"}), timeout=15).read()
+        except Exception:
+            continue
+        if len(data) > 200 and b"@name" in data[:3000]:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+            return out
+    return None
+
+
+def original_paths(port_json, slug):
+    """[(label, mod, path)] for the Vencord/Equicord/BetterDiscord originals of a port."""
+    out = []
+    for e in port_json.get("original") or []:
+        mod = e.get("mod")
+        if mod not in ("Vencord", "Equicord", "BetterDiscord"):
+            continue
+        url = e.get("url") or ""
+        name = e.get("name") or slug
+        path = None
+        m = re.search(r"/(?:tree|blob)/[^/]+/(.+)$", url)
+        rel = m.group(1) if m else ""
+        if mod in ("Vencord", "Equicord") and rel:
+            cand = SRC / mod / rel
+            if cand.exists():
+                path = cand
+        if mod == "BetterDiscord":
+            bd = SRC / "BetterDiscord"
+            base = os.path.basename(rel) if rel else ""
+            for c in (base, base + ".plugin.js", name + ".plugin.js", name.replace(" ", "") + ".plugin.js"):
+                if c and (bd / c).is_file() and c.endswith(".plugin.js"):
+                    path = bd / c
+                    break
+            if path is None:
+                key = norm(name)
+                for f in bd.glob("*.plugin.js"):
+                    if norm(f.name.split(".")[0]) == key or norm(f.name.split(".")[0]) == norm(slug):
+                        path = f
+                        break
+        if path is None and mod == "BetterDiscord":
+            cached = CACHE / "bd" / (norm(name) + ".plugin.js")
+            if cached.exists():
+                path = cached
+            elif FETCH["on"]:
+                path = fetch_bd(name, url)
+        if path is None:
+            try:
+                for p in KIT.resolve(name):
+                    ps = str(p)
+                    if (mod == "BetterDiscord") == ("/BetterDiscord/" in ps) and (mod != "Equicord" or "Equicord" in ps) and (mod != "Vencord" or "Vencord" in ps):
+                        path = p
+                        break
+            except SystemExit:
+                pass
+        out.append((name, mod, path))
+    return out
+
+
+# ---- the port's side -------------------------------------------------------------------------------------------------
+def port_texts(pdir):
+    """word sets of every string a person could read in the port: manifest labels/descriptions and Rust literals."""
+    sets = []
+    try:
+        m = json.load(open(pdir / "yapfast-plugin.json"))
+    except (OSError, ValueError):
+        m = {}
+
+    def walk(o):
+        if isinstance(o, dict):
+            for k in ("label", "description", "placeholder"):
+                if isinstance(o.get(k), str):
+                    sets.append(words(o[k]))
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+    walk(m.get("settings", []))
+    for f in [*(pdir / "src").rglob("*.rs"), *(pdir / "rust" / "src").rglob("*.rs")]:
+        txt = f.read_text(errors="replace")
+        for s in re.findall(r'"((?:[^"\\\n]|\\.){4,200})"', txt):
+            ws = words(s)
+            if ws:
+                sets.append(ws)
+    return m, sets
+
+
+def flat(settings):
+    out = []
+    for s in settings:
+        if s.get("type") in ("heading", "widget"):
+            continue
+        out.append(s)
+        if isinstance(s.get("fields"), list):
+            pass
+    return out
+
+
+def import_map(port_json, mod):
+    imp = (port_json.get("import") or {}).get("settings") or {}
+    m = imp.get(mod)
+    if isinstance(m, str):
+        m = imp.get(m)
+    return m if isinstance(m, dict) else {}
+
+
+def num(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+# ---- compare ---------------------------------------------------------------------------------------------------------
+def compare(port_json, pdir, label, mod, path, port_manifest, port_sets):
+    try:
+        src = KIT.Source(path)
+    except BaseException as e:   # SystemExit from the reader too
+        return {"label": label, "mod": mod, "error": f"could not read the original: {str(e)[:80]}"}
+    orig = [s for s in src.settings if s.get("type") not in (None, "heading", "widget") and not s.get("keybind") and not s.get("hidden")]
+    ports = flat(port_manifest.get("settings", []))
+    by_key = {s["key"]: s for s in ports}
+    imp = import_map(port_json, mod)
+    used = set()
+    res = {"label": label, "mod": mod, "original": len(orig), "matched": 0, "page": 0, "noted": 0, "missing": [], "default": [], "options": [],
+           "type": [], "range": [], "extra_options": 0, "unmatched_port": []}
+
+    def lookup_import(key):
+        for k in (key, "settings." + key, key.removeprefix("settings.")):
+            if k in imp:
+                v = imp[k]
+                return (v, None) if isinstance(v, str) else (v.get("to"), v)
+        return None, None
+
+    def label_match(o):
+        ow = words(o.get("label", ""))
+        best, bscore = None, 0.0
+        for s in ports:
+            if s["key"] in used:
+                continue
+            if FAM.get(s.get("type")) != FAM.get(o.get("type")):
+                continue
+            if norm(o.get("label", "")) == norm(s.get("label", "")):
+                return s
+            pw = words(s.get("label", "") + " " + s.get("description", "") + " " + s["key"].replace("_", " "))
+            if ow:
+                score = len(ow & pw) / len(ow)
+                if score > bscore:
+                    best, bscore = s, score
+        return best if bscore >= 0.75 and len(ow) >= 2 else None
+
+    for o in orig:
+        okey = o["orig"]
+        to, spec = lookup_import(okey)
+        if to is None and isinstance(spec, dict) and spec.get("note"):
+            # port.json says why this one is out (built in, impossible, dropped): noted, not missing
+            res["noted"] += 1
+            continue
+        g = by_key.get(to) if to else None
+        how = "import"
+        if g is None:
+            gk = KIT.snake(okey.split(".")[-1])
+            g = by_key.get(gk) if gk not in used else None
+            how = "key"
+        if g is None:
+            g = label_match(o)
+            how = "label"
+        if g is None:
+            ow = words(o.get("label", ""))
+            if ow and any(ow <= ps for ps in port_sets):
+                res["page"] += 1
+                continue
+            stale = f"; port.json import says {to}, not in the manifest" if to else ""
+            res["missing"].append(f'{okey} ("{(o.get("label") or "")[:50]}", {o.get("type")}{stale})')
+            continue
+        used.add(g["key"])
+        res["matched"] += 1
+        pk = g["key"]
+        if isinstance(spec, dict) and spec.get("accept"):
+            # port.json says the default/type/options differ on purpose (or the reader cannot evaluate the original's)
+            res["accepted"] = res.get("accepted", 0) + 1
+            continue
+        if FAM.get(o.get("type")) != FAM.get(g.get("type")):
+            res.get("type").append(f'{pk}: original {o.get("type")}, port {g.get("type")} [{okey}]')
+        # numbers
+        if FAM.get(o.get("type")) == "num" and FAM.get(g.get("type")) == "num":
+            omin, omax, pmin, pmax = num(o.get("min")), num(o.get("max")), num(g.get("min")), num(g.get("max"))
+            scaled = omin is not None and omax is not None and pmin is not None and pmax is not None and omax > omin and pmax > pmin
+            if scaled:
+                if abs((omax - omin) - (pmax - pmin)) > 1e-9 * max(1, pmax - pmin) and (omin, omax) != (pmin, pmax):
+                    ratio = (pmax - pmin) / (omax - omin)
+                    if not (abs(omin * ratio - pmin) < 1e-6 * max(1, abs(pmin)) and ratio in (1, 10, 100, 1000, 0.1, 0.01, 0.001, 60, 1 / 60, 1000.0)):
+                        res["range"].append(f"{pk}: original {o.get('min')}..{o.get('max')}, port {g.get('min')}..{g.get('max')} [{okey}]")
+                od, pd = num(o.get("default")), num(g.get("default"))
+                if od is not None and pd is not None and abs(od - pd) > 1e-9:
+                    of, pf = (od - omin) / (omax - omin), (pd - pmin) / (pmax - pmin)
+                    if abs(of - pf) > 0.02:
+                        res["default"].append(f"{pk}: original {o.get('default')} (of {o.get('min')}..{o.get('max')}), port {g.get('default')} (of {g.get('min')}..{g.get('max')}) [{okey}]")
+            else:
+                od, pd = num(o.get("default")), num(g.get("default"))
+                if od is not None and pd is not None and abs(od - pd) > 1e-9 * max(1, abs(od)):
+                    res["default"].append(f"{pk}: original {o.get('default')}, port {g.get('default')} [{okey}]")
+            continue
+        if o.get("type") == "select" and g.get("type") == "select":
+            mapping = (spec or {}).get("map") or {}
+            popts = [x for x in g.get("options", []) if isinstance(x, dict)]
+            pvals = {str(x["value"]): x for x in popts}
+
+            def port_option(op):
+                for cand in (mapping.get(str(op.get("_orig"))), mapping.get(str(op.get("value"))), op.get("value"), str(op.get("_orig"))):
+                    if cand is not None and str(cand) in pvals:
+                        return pvals[str(cand)]
+                for x in popts:
+                    if norm(x["value"]) == norm(op.get("value")) or norm(x.get("label", "")) == norm(op.get("label", "")):
+                        return x
+                return None
+            oopts = o.get("options") or []
+            hit = set()
+            lost = []
+            for op in oopts:
+                x = port_option(op)
+                if x is None:
+                    lost.append(str(op.get("label") or op.get("value"))[:30])
+                else:
+                    hit.add(str(x["value"]))
+            if lost:
+                res["options"].append(f"{pk}: port lacks {', '.join(repr(l) for l in lost[:6])}{' ...' if len(lost) > 6 else ''} ({len(lost)} of {len(oopts)}) [{okey}]")
+            res["extra_options"] += len([x for x in popts if str(x["value"]) not in hit]) if oopts else 0
+            # default through the same mapping
+            od = o.get("default")
+            if od is not None and oopts:
+                dop = next((op for op in oopts if str(op.get("value")) == str(od) or str(op.get("_orig")) == str(od)), None)
+                px = port_option(dop) if dop else None
+                if px is not None and str(px["value"]) != str(g.get("default")):
+                    res["default"].append(f'{pk}: original {od}, port {g.get("default")} (the port\'s option for it is {px["value"]}) [{okey}]')
+            continue
+        od, pd = o.get("default"), g.get("default")
+        omap = (spec or {}).get("map") or {}
+        if omap and str(od) in omap:
+            od = omap[str(od)]
+        if od is None and pd in (None, "", False, 0):
+            continue
+        if isinstance(od, bool) or isinstance(pd, bool):
+            if bool(od) != bool(pd):
+                res["default"].append(f"{pk}: original {od}, port {pd} [{okey}]")
+        elif isinstance(od, (int, float)) and isinstance(pd, (int, float)):
+            if abs(od - pd) > 1e-9:
+                res["default"].append(f"{pk}: original {od}, port {pd} [{okey}]")
+        elif isinstance(od, str) and isinstance(pd, str):
+            if od.strip() != pd.strip():
+                res["default"].append(f"{pk}: original {od[:30]!r}, port {pd[:30]!r} [{okey}]")
+        elif od != pd and not (od in (None, "") and pd in (None, "")) and FAM.get(o.get("type")) not in ("list", "color", "pick"):
+            res["default"].append(f"{pk}: original {json.dumps(od)[:30]}, port {json.dumps(pd)[:30]} [{okey}]")
+    res["unmatched_port"] = [s["key"] for s in ports if s["key"] not in used]
+    return res
+
+
+def guess_mod(path):
+    s = str(path)
+    if s.endswith(".plugin.js") or "/BetterDiscord/" in s:
+        return "BetterDiscord"
+    return "Equicord" if "Equicord" in s else "Vencord"
+
+
+def parity_port(pdir, explicit=()):
+    pdir = Path(pdir).resolve()
+    slug = pdir.name
+    try:
+        port_json = json.load(open(pdir / "port.json"))
+    except (OSError, ValueError):
+        if not explicit:
+            return {"port": slug, "error": "no readable port.json (or give --original PATH)"}
+        port_json = {}
+    manifest, sets = port_texts(pdir)
+    if explicit:
+        origs = [(Path(e).name.split(".")[0], guess_mod(e), Path(e)) for e in explicit]
+    else:
+        origs = original_paths(port_json, slug)
+    out = {"port": slug, "originals": []}
+    if not origs:
+        out["note"] = "no Vencord/Equicord/BetterDiscord original (" + ", ".join(sorted({str(e.get('mod')) for e in port_json.get('original') or []})) + ")"
+        return out
+    for label, mod, path in origs:
+        if path is None:
+            out["originals"].append({"label": label, "mod": mod, "error": "original source not found (--original PATH, or ORIGINALS_DIR in devkit.conf)"})
+            continue
+        out["originals"].append(compare(port_json, pdir, label, mod, path, manifest, sets))
+    return out
+
+
+def line_for(r):
+    parts = []
+    for k in ("missing", "default", "options", "type", "range"):
+        if r.get(k):
+            parts.append(f"{k} {len(r[k])}")
+    return parts
+
+
+def main(argv):
+    mode, as_json, args, all_repo, explicit = "line", False, [], None, []
+    it = iter(argv)
+    for a in it:
+        if a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        elif a == "--list":
+            mode = "list"
+        elif a == "--summary":
+            mode = "summary"
+        elif a == "--json":
+            as_json = True
+        elif a == "--original":
+            explicit.append(next(it))
+        elif a == "--fetch":
+            FETCH["on"] = True
+        elif a == "--all":
+            all_repo = ""
+        elif a.startswith("-"):
+            print(f"yport-parity: unknown option {a} (see --help)", file=sys.stderr)
+            return 2
+        else:
+            args.append(a)
+    if all_repo == "" and args and Path(args[0]).is_dir() and not (Path(args[0]) / "yapfast-plugin.json").exists():
+        all_repo = args.pop(0)
+    dirs = []
+    if all_repo is not None:
+        root = Path(all_repo or _cfg.plugin_dir or ".")
+        dirs += [d for d in (sorted(root.iterdir()) if root.is_dir() else []) if (d / "yapfast-plugin.json").is_file()]
+        if not dirs and (root / "plugins").is_dir():
+            dirs += [d for d in sorted((root / "plugins").iterdir()) if (d / "yapfast-plugin.json").is_file()]
+    dirs += [Path(a) for a in args]
+    if not dirs:
+        print("usage: yport-parity [--original PATH] [--list|--summary|--json] PLUGIN_DIR... | --all [DIR]   (see --help)", file=sys.stderr)
+        return 2
+    results = []
+    for d in dirs:
+        try:
+            results.append(parity_port(d, explicit))
+        except Exception as e:   # one odd port must not hide the others
+            results.append({"port": Path(d).name, "error": f"{type(e).__name__}: {str(e)[:80]}"})
+    if as_json:
+        print(json.dumps(results, indent=1, default=str))
+        return 0
+    tot = {"ports": 0, "with_original": 0, "diff_ports": 0, "missing": 0, "default": 0, "options": 0, "type": 0, "range": 0, "errors": 0}
+    for r in results:
+        tot["ports"] += 1
+        if r.get("error") or not r.get("originals"):
+            if mode == "list" or r.get("error"):
+                print(f"{r['port']}: {r.get('error') or r.get('note')}")
+            tot["errors"] += 1 if r.get("error") else 0
+            continue
+        tot["with_original"] += 1
+        any_diff = False
+        lines = []
+        for o in r["originals"]:
+            if o.get("error"):
+                lines.append(f"  [{o['mod']} {o['label']}] {o['error']}")
+                tot["errors"] += 1
+                continue
+            parts = line_for(o)
+            head = f"[{o['mod']} {o['label']}: {o['original']} settings, {o['matched']} in the manifest, {o['page']} on its own page"
+            head += f", {o['noted']} noted in port.json" if o.get("noted") else ""
+            head += f", {o['accepted']} accepted in port.json" if o.get("accepted") else ""
+            head += f", {o['extra_options']} extra options]" if o["extra_options"] else "]"
+            if parts:
+                any_diff = True
+                for k in ("missing", "default", "options", "type", "range"):
+                    tot[k] += len(o[k])
+                lines.append(f"  {head} " + ", ".join(parts))
+                if mode == "list":
+                    for k in ("missing", "default", "options", "type", "range"):
+                        for x in o[k]:
+                            lines.append(f"      {k}: {x}")
+            elif mode == "list":
+                lines.append(f"  {head} no differences")
+        if any_diff:
+            tot["diff_ports"] += 1
+        if mode == "summary":
+            continue
+        if any_diff or mode == "list":
+            print(f"{r['port']}:")
+            print("\n".join(lines))
+    print(f"{tot['ports']} plugin(s), {tot['with_original']} with a Vencord/Equicord/BetterDiscord original, {tot['diff_ports']} differ: "
+          f"missing {tot['missing']}, default {tot['default']}, options {tot['options']}, type {tot['type']}, range {tot['range']}"
+          + (f"; {tot['errors']} could not be read" if tot["errors"] else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

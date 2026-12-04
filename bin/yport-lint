@@ -1,0 +1,787 @@
+#!/usr/bin/env -S python3 -I
+"""yport-lint [--rule R,...] [--fix-only] [--summary | --brief | --json] [PLUGIN_DIR... | --all [DIR]]
+
+Static lint for Yapfast plugins: manifest + Rust source strings (+ port.json when there is one), no build, about 1 s.
+yport-check runs it too (a note under each port). Each finding: file:line: rule: what -> fix hint.
+
+  case     a menu row / button / label that is Title Case instead of sentence case like Yapfast's own
+           ("Duplicate Category" -> "Duplicate category"). Menu rows, keybinds, rail items, header buttons, ui:: buttons
+           and menu helpers are `fix`; setting labels and select option labels are `note` (many are the original's own).
+  note     internal notes in text a person reads: "not checked against", TODO, FIXME, "the owner", "PR #", "modelled on",
+           "port of" or a mod's name inside a LABEL (descriptions may say "A port of ..."), and the same in port.json
+  colour   a hard-coded colour in the port's code (ytheme-lint's colour rule; allow-list there too)
+  select   a select/dropdown/segmented option label longer than 24 characters (the control clips it)
+  size     a picture/avatar/icon drawn wider or taller than 48 px (Discord: avatars 16-40, list icons 20-32); a thumbnail
+           whose width and height differ is left alone
+  prose    an em dash, or AI-sounding phrasing ("seamless", "leverage", "effortlessly", "game-changer" ...) in a description
+  Severity: fix = change it; note = tidy it (setting labels' case, a long option label near the limit).
+Options: --fix-only (hide notes)  --rule case,colour  --summary (counts per rule and per port)  --brief (one short line, "" when
+  clean: what yport-check prints)  --json  --all [DIR] (every plugin folder under DIR: DIR/*/yapfast-plugin.json or DIR/plugins/*; default PLUGIN_DIR from devkit.conf, else the current directory)
+Allow-list: `// ylint-ok why` on the line or the line above in Rust (above a multi-line statement such as json!({ ... });
+  it covers the whole statement; on its last line, `});  // ylint-ok why`, it covers the whole statement back to its
+  start), `// ylint-ok-start` ... `// ylint-ok-end` for a block, `// ylint-ok-file` for a file; JSON has no comments, so
+  ylint-allow.txt (current directory, or YLINT_ALLOW=FILE): `PATH-GLOB RULE [TEXT]  # why`  (TEXT = a substring of the flagged text; RULE may be * )
+Exit: 0 no `fix` findings, 1 some.
+"""
+import fnmatch, importlib.machinery, importlib.util, json, os, re, subprocess, sys
+
+HOME = os.path.expanduser("~")
+BIN = os.path.dirname(os.path.abspath(__file__))
+ALLOWFILE = os.environ.get("YLINT_ALLOW") or ("ylint-allow.txt" if os.path.isfile("ylint-allow.txt") else os.path.join(BIN, "..", "ylint-allow.txt"))
+RULES = ["case", "note", "colour", "select", "size", "prose"]
+SELECT_MAX = 24
+SIZE_MAX = 48
+
+
+def load_theme():
+    loader = importlib.machinery.SourceFileLoader("ytheme_lint", os.path.join(BIN, "ytheme-lint"))
+    spec = importlib.util.spec_from_loader("ytheme_lint", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+TH = load_theme()
+
+# ---- vocab ---------------------------------------------------------------------------------------------------------
+# Words that keep their capital inside a sentence-case label (names of things, not Title Case). Only real proper
+# nouns: NOT ordinary words that are also products (Emoji, Bot, Switch, Element ...): "Copy Emoji Link" -> "Copy emoji link".
+PROPER = set("""
+Discord Nitro Yapfast Spotify YouTube Twitch Twitter Google DeepL Kagi Vencord Equicord BetterDiscord Tenor Giphy Wikipedia
+Steam Windows Linux Mac macOS Android iOS iPhone Slack Reddit Bluesky Mastodon Telegram GitHub GitLab Imgur Catbox Pomf
+Bing Yandex Microsoft Apple Amazon Netflix Firefox Chrome Chromium Edge Opera Brave Safari Wayland X11 Xorg Hyprland KDE GNOME
+Python Rust JavaScript TypeScript JSON CSS HTML Markdown Unicode ASCII Base64 OpenAI ChatGPT Claude Gemini Clyde
+Roblox Minecraft Fortnite Valorant Genshin Overwatch Hypixel Xbox PlayStation Nintendo Wii Tor Patreon Ko-fi Tumblr Pinterest Instagram TikTok Facebook Snapchat WhatsApp Skype
+ReviewDB Pronouns PronounDB Vesktop Equibop Arrpc Lanyard Last.fm Shazam Musixmatch LRCLIB Deezer Tidal Bandcamp SoundCloud
+Fahrenheit Celsius Kelvin Monday Tuesday Wednesday Thursday Friday Saturday Sunday January February March April May June July
+August September October November December Roman Latin Cyrillic Arabic Chinese Japanese Korean English French German Spanish
+Russian Portuguese Italian Dutch Polish Turkish Hindi Hebrew Greek Thai Vietnamese Indonesian Swedish Norwegian Danish Finnish
+Ukrainian Czech Hungarian Romanian Persian Bengali Tamil Urdu Welsh Irish Scottish Esperanto Klingon
+Ctrl Alt Shift Enter Esc Escape Tab Backspace Super Cmd Baidu Jan Feb Mar Apr Jun Jul Aug Sep Sept Oct Nov Dec Mon Tue Wed Thu Fri Sat Sun
+PlayStation Network Apple Music Roblox Xbox Live SoundCloud Last.fm
+""".split())
+# a label word that is plainly a sentence start after punctuation does not count
+ACRONYM = re.compile(r"^[A-Z0-9][A-Z0-9&'/\-\.+]*[A-Z0-9]s?$|^[A-Z]$")
+CAMEL = re.compile(r"[a-z][A-Z]")
+
+NOTES = [  # (regex, what, labels only, severity)
+    (re.compile(r"not checked against", re.I), '"not checked against"', False, "fix"),
+    (re.compile(r"\bTODO\b|\bFIXME\b|\bXXX\b"), "a TODO/FIXME marker", False, "fix"),
+    # "the owner" alone is often a server's owner; flag the project-owner phrasings
+    (re.compile(r"\bthe owner'?s? (?:own|request|rule|PR|pull request|feature|Yapfast)\b|\bowner'?s (?:own )?(?:Yapfast )?(?:PR|pull request|request)\b|\bthe owner (?:said|asked|wants|wanted|approved|decided)\b", re.I), '"the owner" (the project owner)', False, "fix"),
+    (re.compile(r"\bPR\s*#\d+|\bpull request\s*#\d+", re.I), '"PR #"', False, "fix"),
+    (re.compile(r"modell?ed on", re.I), '"modelled on"', False, "fix"),
+    (re.compile(r"\bport of\b|\bported (?:from|by)\b", re.I), '"port of" in a label', True, "fix"),
+    (re.compile(r"\b(?:Vencord|Equicord|BetterDiscord)\b"), "a mod's name in a label", True, "note"),
+    (re.compile(r"\byplug\b|\bharness\b|\bwasm\b|\bplugin\.wasm\b|\bport\.json\b", re.I), "a dev tool/file name", True, "fix"),
+    (re.compile(r"\blorem ipsum\b|\bplaceholder text\b", re.I), "placeholder text", False, "fix"),
+]
+# port.json is documentation (the README is built from it): only these count there
+PORTJSON_NOTES = (0, 1, 2, 4, 8)
+AIISH = re.compile(
+    r"\b(?:seamless(?:ly)?|leverag(?:e|es|ing)|delve|effortless(?:ly)?|game-?changer|tapestry|"
+    r"supercharge[sd]?|unlock(?:s|ed)? the (?:full )?power|streamlin(?:e|es|ed|ing)|empower(?:s|ed|ing)?|"
+    r"in today's|whether you(?:'re| are)|it'?s worth noting|dive (?:in|into)|crafted|comprehensive|cutting-edge|"
+    r"state-of-the-art|ensure that|enhance[sd]? your|take[s]? your .{1,20} to the next level|a testament|"
+    r"not just .{3,40}, but|look no further)\b", re.I)
+PRE = re.compile(r"checked|todo|fixme|xxx|owner|pr\s*#|pull request|modell?ed|port|vencord|equicord|betterdiscord|yplug|harness|wasm|lorem|placeholder")
+AI_PRE = re.compile(r"seamless|leverag|delve|effortless|changer|tapestry|supercharge|power|streamlin|empower|today's|whether you|worth noting|dive |crafted|comprehensive|cutting|state-of|ensure|enhance|next level|testament|not just|look no")
+EMDASH = re.compile("\u2014|\u2015| -- ")
+
+IMAGEISH = re.compile(r"avatar|icon|logo|pfp|server|emoji|picture|badge|member|user|row|item|entry|image|thumb|tile|cell|pic\b", re.I)
+
+
+CACHE = os.path.join(HOME, ".cache/yport-lint/strip.pickle")
+_cache = {"d": None, "dirty": False}
+
+
+def strip_cached(text):
+    """TH.strip_rust is a char loop in Python (about 10 ms per KB); the result only depends on the text, so keep it by hash."""
+    import hashlib, pickle
+    if _cache["d"] is None:
+        try:
+            _cache["d"] = pickle.load(open(CACHE, "rb"))
+        except Exception:
+            _cache["d"] = {}
+    k = hashlib.md5(text.encode("utf-8", "replace")).hexdigest()
+    hit = _cache["d"].get(k)
+    if hit is None:
+        hit = TH.strip_rust(text)
+        _cache["d"][k] = hit
+        _cache["dirty"] = True
+    return hit
+
+
+def save_cache():
+    import pickle
+    if _cache["dirty"] and _cache["d"] is not None:
+        os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+        tmp = CACHE + f".{os.getpid()}"
+        with open(tmp, "wb") as f:
+            pickle.dump(_cache["d"], f, protocol=4)
+        os.replace(tmp, CACHE)
+
+
+# ---- findings --------------------------------------------------------------------------------------------------------
+class Finding:
+    __slots__ = ("port", "file", "line", "rule", "sev", "text", "msg", "hint")
+
+    def __init__(self, port, file, line, rule, sev, text, msg, hint):
+        self.port, self.file, self.line, self.rule, self.sev, self.text, self.msg, self.hint = port, file, line, rule, sev, text, msg, hint
+
+    def row(self):
+        return f"{self.file}:{self.line}: {self.rule}[{self.sev}]: {self.msg} -> {self.hint}"
+
+
+def load_allow():
+    out = []
+    try:
+        for l in open(ALLOWFILE):
+            l = l.split("#")[0].strip()
+            if not l:
+                continue
+            parts = l.split(None, 2)
+            if len(parts) < 2:
+                continue
+            out.append((parts[0], parts[1], parts[2] if len(parts) > 2 else ""))
+    except OSError:
+        pass
+    return out
+
+
+ALLOW = load_allow()
+ALLOW_THEME = TH.load_allow()
+
+
+def allowed(rel, rule, text):
+    for glob, r, sub in ALLOW:
+        if r not in ("*", rule):
+            continue
+        if not (fnmatch.fnmatch(rel, glob) or fnmatch.fnmatch(rel, "*/" + glob) or fnmatch.fnmatch(rel, glob + "/*")):
+            continue
+        if sub and sub not in text:
+            continue
+        return True
+    return False
+
+
+# ---- text checks (shared by manifest, Rust and port.json strings) -----------------------------------------------------
+PHRASES = ["Do Not Disturb", "Apple Music", "YouTube Music", "Amazon Music", "Mod View", "Xbox Live", "PlayStation Network",
+           "Nintendo Switch", "Server Boost", "Content Warning", "Message Content", "Developer Mode", "Quick Switcher"]
+
+
+def is_title_case(label, extra_proper=()):
+    """True when a multi-word label capitalises words after the first (and is not just names/acronyms)."""
+    for ph in PHRASES:
+        label = label.replace(ph, "x")
+    words = re.findall(r"[^\s]+", label)
+    if sum(1 for w in words if any(ch.isalpha() for ch in w)) < 2:
+        return False
+    bad = 0
+    prev_end = True   # first word starts a sentence
+    for w in words:
+        core = w.strip("\"'()[]{}.,;:!?*_`")
+        if not any(ch.isalpha() for ch in core):
+            continue                       # an emoji, a plus, a number: not a word, and the sentence has not started yet
+        starts = prev_end
+        prev_end = w.endswith((":", ".", "!", "?")) or w in ("-", "\u2013", "\u2014")
+        if starts or not core[0].isupper():
+            continue
+        base = re.sub(r"'s$", "", core)
+        if (core in PROPER or base in PROPER or core in extra_proper or base in extra_proper or ACRONYM.match(core) or ACRONYM.match(base)
+                or CAMEL.search(core) or any(ch.isdigit() for ch in core) or core.rstrip("s") in PROPER):
+            continue
+        bad += 1
+    return bad > 0
+
+
+def sentence_case(label):
+    """a best-effort sentence-case version: the first word keeps its capital, others lose it unless a name."""
+    out = []
+    for i, w in enumerate(label.split(" ")):
+        core = w.strip("\"'()[]{}.,;:!?*_`")
+        if i == 0 or not core or not core[0].isupper() or core in PROPER or ACRONYM.match(core) or ACRONYM.match(re.sub(r"'s$", '', core)) or CAMEL.search(core):
+            out.append(w)
+        else:
+            out.append(w.replace(core, core[0].lower() + core[1:], 1))
+    return " ".join(out)
+
+
+def check_text(port, file, line, text, kind, out, is_label, rules, prose_ok=True, only=None):
+    """notes / prose findings on one visible string. kind: where it came from (for the message).
+    only = indexes into NOTES that apply (port.json)."""
+    if not text or not isinstance(text, str):
+        return
+    low = text.lower()
+    if not PRE.search(low) and "\u2014" not in text and "--" not in text and not AI_PRE.search(low):
+        return
+    if "note" in rules:
+        for n, (rx, what, labels_only, sev) in enumerate(NOTES):
+            if labels_only and not is_label:
+                continue
+            if only is not None and n not in only:
+                continue
+            m = rx.search(text)
+            if m:
+                out.append(Finding(port, file, line, "note", sev, text, f'{kind} says {what}: "{clip(text)}"',
+                                   "write what the plugin does for a person; keep dev notes in port.json differs/notes or a code comment"))
+                break
+    if "prose" in rules and prose_ok:
+        if EMDASH.search(text):
+            out.append(Finding(port, file, line, "prose", "fix", text, f'{kind} has an em dash: "{clip(text)}"',
+                               "use a comma, a colon, brackets or two sentences"))
+        m = AIISH.search(text)
+        if m:
+            out.append(Finding(port, file, line, "prose", "fix", text, f'{kind} reads like AI copy ("{m.group(0)}"): "{clip(text)}"',
+                               "say the plain thing, short and concrete, as Yapfast's own settings do"))
+
+
+def clip(t, n=60):
+    t = " ".join(t.split())
+    return t if len(t) <= n else t[: n - 1] + "..."
+
+
+# ---- JSON locating ----------------------------------------------------------------------------------------------------
+class Locator:
+    """line of a JSON string value in the file, in reading order (duplicates take successive lines)."""
+    PAIR = re.compile(r'"([A-Za-z_]\w*)"\s*:\s*("(?:[^"\\]|\\.)*")')
+
+    def __init__(self, text):
+        self.lines = text.splitlines()
+        self.at = {}      # (key, value) -> [lines]
+        self.used = {}
+        for i, l in enumerate(self.lines):
+            if '"' not in l:
+                continue
+            for m in self.PAIR.finditer(l):
+                try:
+                    v = json.loads(m.group(2))
+                except ValueError:
+                    continue
+                self.at.setdefault((m.group(1), v), []).append(i + 1)
+
+    def find(self, key, value):
+        hits = self.at.get((key, value))
+        if not hits:
+            return 1
+        n = self.used.get((key, value), 0)
+        self.used[(key, value)] = n + 1
+        return hits[min(n, len(hits) - 1)]
+
+
+# ---- manifest ----------------------------------------------------------------------------------------------------------
+def own_name_words(m):
+    return {re.sub(r"'s$", "", w) for w in re.findall(r"[A-Za-z][A-Za-z0-9']+", m.get("name", ""))}
+
+
+def lint_manifest(port, pdir, rules, out):
+    rel = f"{port}/yapfast-plugin.json"
+    path = os.path.join(pdir, "yapfast-plugin.json")
+    try:
+        text = open(path, encoding="utf-8").read()
+        m = json.loads(text)
+    except (OSError, ValueError):
+        return
+    loc = Locator(text)
+    own_words = own_name_words(m)   # the plugin's own name keeps its caps
+
+    def label(kind, key, value, fix_case, select_opt=False):
+        line = loc.find(key, value)
+        if "case" in rules and is_title_case(value, own_words):
+            out.append(Finding(port, rel, line, "case", "fix" if fix_case else "note", value,
+                               f'{kind} "{clip(value)}" is Title Case', f'sentence case like Yapfast\'s own: "{clip(sentence_case(value))}"'))
+        check_text(port, rel, line, value, kind, out, True, rules)
+        if select_opt and "select" in rules and len(value) > SELECT_MAX:
+            out.append(Finding(port, rel, line, "select", "fix" if len(value) > SELECT_MAX + 6 else "note", value,
+                               f'{kind} "{clip(value)}" is {len(value)} characters (the select clips past ~{SELECT_MAX})',
+                               f"shorten to {SELECT_MAX} or fewer; the explanation belongs in the setting's description"))
+
+    def prose(kind, key, value):
+        line = loc.find(key, value)
+        check_text(port, rel, line, value, kind, out, False, rules)
+
+    prose("description", "description", m.get("description", ""))
+    for e in m.get("menus", []):
+        label("menu row", "label", e.get("label", ""), True)
+    for k, nice in (("keybinds", "keybind"), ("rail_items", "rail item"), ("header_buttons", "header button")):
+        for e in m.get(k, []):
+            label(nice, "label", e.get("label", ""), True)
+    for c in m.get("commands", []):
+        prose(f"command /{c.get('name')} description", "description", c.get("description", ""))
+        for o in c.get("options", []):
+            prose(f"command option {o.get('name')}", "description", o.get("description", ""))
+
+    def walk(items):
+        for s in items:
+            if s.get("label"):
+                label(f"setting {s.get('key')} label", "label", s["label"], False)
+            for k in ("description", "placeholder", "pattern_message"):
+                if s.get(k):
+                    prose(f"setting {s.get('key')} {k}", k, s[k])
+            for o in s.get("options", []) or []:
+                if isinstance(o, dict) and o.get("label"):
+                    label(f"setting {s.get('key')} option", "label", o["label"], False, select_opt=True)
+            if isinstance(s.get("fields"), list):
+                walk(s["fields"])
+    walk(m.get("settings", []))
+
+
+def lint_portjson(port, pdir, rules, out):
+    rel = f"{port}/port.json"
+    path = os.path.join(pdir, "port.json")
+    try:
+        text = open(path, encoding="utf-8").read()
+        p = json.loads(text)
+    except (OSError, ValueError):
+        return
+    loc = Locator(text)
+    for key in ("differs", "notes"):
+        for s in p.get(key, []) or []:
+            if isinstance(s, str):
+                check_text(port, rel, find_item(loc, s), s, f"port.json {key}", out, False, rules, prose_ok=True, only=PORTJSON_NOTES)
+    for o in p.get("original", []) or []:
+        for k in ("mod", "name"):
+            v = o.get(k)
+            if isinstance(v, str):
+                line = loc.find(k, v)
+                if "note" in rules and re.search(r"\bthe owner\b|\bPR\s*#|modell?ed on|not checked|pull request", v, re.I):
+                    out.append(Finding(port, rel, line, "note", "fix", v, f'port.json original {k} says an internal note: "{clip(v)}"',
+                                       'name the original plainly ("Yapfast" or the project); the story goes in notes'))
+
+
+def find_item(loc, s):
+    needle = json.dumps(s, ensure_ascii=False)[1:-1][:40]
+    for i, l in enumerate(loc.lines):
+        if needle in l:
+            return i + 1
+    needle = json.dumps(s)[1:-1][:40]
+    for i, l in enumerate(loc.lines):
+        if needle in l:
+            return i + 1
+    return 1
+
+
+# ---- Rust --------------------------------------------------------------------------------------------------------------
+STR = re.compile(r'b?r(#*)"(.*?)"\1|"((?:[^"\\]|\\.)*)"', re.S)
+CALLS = {  # ui:: function -> {arg index: (kind, case severity or None)}
+    "menu_button": {1: ("menu row", "fix")}, "menu_danger": {1: ("menu row", "fix")}, "menu_toggle": {1: ("menu row", "fix")},
+    "button": {1: ("button", "fix")}, "primary": {1: ("button", "fix")}, "secondary": {1: ("button", "fix")},
+    "danger": {1: ("button", "fix")}, "ghost": {1: ("button", "fix")}, "link_button": {1: ("button", "fix")},
+    "button_kind": {1: ("button", "fix")}, "icon_button": {2: ("button", "fix")}, "button_logo": {1: ("button", "fix")},
+    "toggle": {1: ("toggle", "note")}, "switch": {1: ("toggle", "note")}, "dropdown": {1: ("dropdown label", "note")},
+    "picker_with_icons": {1: ("picker label", "note")}, "setting": {0: ("setting label", "note")},
+    "setting_with": {0: ("setting label", "note")}, "slider": {1: ("slider label", "note")}, "number": {1: ("number label", "note")},
+    "textarea": {1: ("label", "note")}, "color_setting": {0: ("label", "note")},
+}
+OPTION_CALLS = {"dropdown": 2, "segmented": 1, "picker_with_icons": 2}
+PROSE_ARGS = {"switch": 2, "setting": 1, "setting_with": 1, "color_setting": 1}
+
+
+def split_args(code, i):
+    """code[i] is just after '(' -> ([(start, end)], end index of ')') at top level; strings and brackets skipped."""
+    args, depth, start, n = [], 0, i, len(code)
+    j = i
+    while j < n:
+        c = code[j]
+        if c == '"':
+            m = STR.match(code, j)
+            j = m.end() if m else j + 1
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                args.append((start, j))
+                return args, j
+            depth -= 1
+        elif c == "," and depth == 0:
+            args.append((start, j)); start = j + 1
+        j += 1
+    return args, n
+
+
+def literal(code, a, b):
+    seg = code[a:b].strip()
+    m = STR.fullmatch(seg)
+    if m:
+        return m.group(2) if m.group(2) is not None else unescape(m.group(3))
+    return None
+
+
+def unescape(s):
+    return s.replace("\\n", " ").replace('\\"', '"').replace("\\'", "'").replace("\\\\", "\\").replace("\\u{2014}", "\u2014")
+
+
+def rust_files(pdir):
+    for sub in ("src", os.path.join("rust", "src")):   # a plain crate, or the template's rust/ folder
+        for dp, dn, fn in os.walk(os.path.join(pdir, sub)):
+            dn[:] = [d for d in dn if d not in ("tests", "target")]
+            for f in sorted(fn):
+                if f.endswith(".rs") and f not in ("tests.rs",):
+                    yield os.path.join(dp, f)
+
+
+def _depth(line):
+    """net bracket depth change of one code line, ignoring string and char literals."""
+    t = STR.sub('""', line)
+    t = re.sub(r"'(?:\\.|[^'\\])'", "''", t)
+    return sum(t.count(c) for c in "([{") - sum(t.count(c) for c in ")]}")
+
+
+def ok_line_set(code_lines, comm):
+    """0-based lines covered by `// ylint-ok`:
+    - the line it is on; a comment-only line also covers the next line, and when that line starts a multi-line statement
+      (json!({ ... });, a call over several lines ending in `;`) the whole statement;
+    - at the END of a multi-line statement (the `});` line) it covers the whole statement back to where it starts;
+    - a block `// ylint-ok-start` ... `// ylint-ok-end` covers every line between."""
+    n = len(code_lines)
+    ok = set()
+
+    def stmt_forward(i):          # last line of the statement that starts at i, or None when it is not a `;`/`,` statement
+        d = 0
+        for j in range(i, min(n, i + 400)):
+            d += _depth(code_lines[j])
+            if d <= 0:
+                end = code_lines[j].rstrip()
+                return j if (d == 0 and end.endswith((";", ","))) else None
+        return None
+
+    def stmt_back(i):             # first line of the statement that ends at i (net depth <= 0), or i
+        d = 0
+        for j in range(i, max(-1, i - 400), -1):
+            d += _depth(code_lines[j])
+            if d >= 0 and j < i:
+                return j if d == 0 else i
+        return i
+
+    start = None
+    for i, c in enumerate(comm):
+        if "ylint-ok-start" in c:
+            start = i
+        elif "ylint-ok-end" in c:
+            if start is not None:
+                ok.update(range(start, i + 2))
+            start = None
+        elif re.search(r"ylint-ok(?![-\w])", c):
+            ok.add(i)
+            if not code_lines[i].strip():
+                ok.add(i + 1)
+                if i + 1 < n:
+                    e = stmt_forward(i + 1)
+                    if e is not None:
+                        ok.update(range(i + 1, e + 1))
+            elif _depth(code_lines[i]) < 0:
+                ok.update(range(stmt_back(i), i + 1))
+    if start is not None:
+        ok.update(range(start, n))
+    return ok
+
+
+def lint_rust(port, pdir, rules, out, own_words=frozenset()):
+    for f in rust_files(pdir):
+        rel = os.path.relpath(f, os.path.dirname(pdir))
+        text = open(f, encoding="utf-8", errors="replace").read()
+        pairs = strip_cached(text)
+        code_lines = [p[0] for p in pairs]
+        comm = [p[1] for p in pairs]
+        if any("ylint-ok-file" in c for c in comm):
+            continue
+        theme_file_ok = any("ytheme-ok-file" in c for c in comm)
+        skip = TH.test_lines(code_lines)
+        ok_lines = ok_line_set(code_lines, comm)
+        # blank the test items, keep the line count
+        code = "\n".join("" if i in skip else l for i, l in enumerate(code_lines))
+        offs = [0]
+        for l in code.split("\n"):
+            offs.append(offs[-1] + len(l) + 1)
+
+        def line_of(pos):
+            lo, hi = 0, len(offs) - 1
+            while lo < hi - 1:
+                mid = (lo + hi) // 2
+                if offs[mid] <= pos:
+                    lo = mid
+                else:
+                    hi = mid
+            return lo + 1
+
+        mine = []
+        # 1. every string with a space: notes, prose
+        for m in STR.finditer(code):
+            s = m.group(2) if m.group(2) is not None else unescape(m.group(3) or "")
+            if " " not in s.strip() or len(s) < 6:
+                continue
+            ln = line_of(m.start())
+            if ln - 1 in ok_lines:
+                continue
+            check_text(port, rel, ln, s, "UI text", mine, False, rules)
+        # 2. ui:: calls: labels and option lists
+        for m in re.finditer(r"\bui::(\w+)\s*\(|\.(\w+)\s*\(", code):
+            name = m.group(1) or m.group(2)
+            if name not in CALLS and name not in OPTION_CALLS and name not in PROSE_ARGS:
+                continue
+            if m.group(2) and name not in ("setting", "setting_with"):
+                continue
+            args, _ = split_args(code, m.end())
+            ln = line_of(m.start())
+            for idx, (kind, sev) in CALLS.get(name, {}).items():
+                if idx < len(args):
+                    lab = literal(code, *args[idx])
+                    if lab:
+                        al = line_of(args[idx][0] + (len(code[args[idx][0]:args[idx][1]]) - len(code[args[idx][0]:args[idx][1]].lstrip())))
+                        if "case" in rules and is_title_case(lab, own_words) and al - 1 not in ok_lines:
+                            mine.append(Finding(port, rel, al, "case", sev, lab, f'{kind} "{clip(lab)}" is Title Case',
+                                                f'sentence case like Yapfast\'s own: "{clip(sentence_case(lab))}"'))
+                        if al - 1 not in ok_lines:
+                            check_text(port, rel, al, lab, kind, mine, True, rules)
+            if name in OPTION_CALLS and OPTION_CALLS[name] < len(args) and "select" in rules:
+                a, b = args[OPTION_CALLS[name]]
+                for sm in STR.finditer(code, a, b):
+                    s = sm.group(2) if sm.group(2) is not None else unescape(sm.group(3) or "")
+                    al = line_of(sm.start())
+                    if len(s) > SELECT_MAX and al - 1 not in ok_lines:
+                        mine.append(Finding(port, rel, al, "select", "fix" if len(s) > SELECT_MAX + 6 else "note", s,
+                                            f'option "{clip(s)}" is {len(s)} characters (the select clips past ~{SELECT_MAX})',
+                                            f"shorten to {SELECT_MAX} or fewer"))
+        # json!({ "label": "...", "text": "..." }) rows and options built by hand
+        for m in re.finditer(r'"(label|text)"\s*:\s*("(?:[^"\\]|\\.)*")', code):
+            lab = unescape(m.group(2)[1:-1])
+            ln = line_of(m.start())
+            if ln - 1 in ok_lines:
+                continue
+            ctx = code[max(0, m.start() - 160):m.start()]
+            if re.search(r'"kind"\s*:\s*"(?:button|menu_item|menu|item|toggle|tile|link)"', ctx + code[m.end():m.end() + 80]) or m.group(1) == "label":
+                if "case" in rules and is_title_case(lab, own_words):
+                    mine.append(Finding(port, rel, ln, "case", "fix" if m.group(1) == "label" and "option" not in ctx else "note", lab,
+                                        f'label "{clip(lab)}" is Title Case', f'sentence case like Yapfast\'s own: "{clip(sentence_case(lab))}"'))
+                check_text(port, rel, ln, lab, "label", mine, True, rules)
+        # 3. picture sizes
+        if "size" in rules:
+            for m in re.finditer(r'(\w+)\s*\[\s*"(width|height|size)"\s*\]\s*=\s*(?:json!\()?\s*(\d+)', code):
+                var, dim, n = m.group(1), m.group(2), int(m.group(3))
+                ln = line_of(m.start())
+                if n > SIZE_MAX and IMAGEISH.search(var) and ln - 1 not in ok_lines and not thumbnail(code, m, var):
+                    mine.append(Finding(port, rel, ln, "size", "fix", str(n), f"{var}[\"{dim}\"] = {n} px picture/avatar/icon",
+                                        f"Discord draws avatars at 16-40 px and list icons at 20-32; use {min(n, 32)} or smaller, or add // ylint-ok why"))
+            for m in re.finditer(r'\{[^{}]*"(?:src|icon)"[^{}]*"(?:width|height)"\s*:\s*(\d+)[^{}]*\}', code):
+                n = int(m.group(1))
+                ln = line_of(m.start())
+                body = m.group(0)
+                if n > SIZE_MAX and ln - 1 not in ok_lines and ("round" in body or "tile" in body or IMAGEISH.search(body)) and not re.search(r'"height"\s*:\s*(?!%d\b)\d+' % n, body):
+                    mine.append(Finding(port, rel, ln, "size", "fix", str(n), f"picture/tile drawn {n} px wide",
+                                        "Discord's server/avatar tiles are 32-48 px; smaller, or add // ylint-ok why"))
+            for m in re.finditer(r"\bglyph_sized\s*\(([^;]*?),\s*(\d+)\s*\)", code):
+                n = int(m.group(2))
+                if n > SIZE_MAX and line_of(m.start()) - 1 not in ok_lines:
+                    mine.append(Finding(port, rel, line_of(m.start()), "size", "fix", str(n), f"glyph_sized {n} px icon",
+                                        "Discord's icons are 16-24 px; use 24 or smaller, or add // ylint-ok why"))
+        # 4. colours: ytheme-lint's rule and markers, over the lines already stripped
+        if "colour" in rules and not theme_file_ok and not TH.allowed_by_file(rel, "colour", ALLOW_THEME):
+            block = False
+            for i, (c, cm) in enumerate(pairs):
+                if "ytheme-ok-begin" in cm:
+                    block = True
+                if "ytheme-ok-end" in cm:
+                    block = False
+                    continue
+                if i in skip or not c.strip() or block or TH.OK.search(cm) or (i > 0 and not code_lines[i - 1].strip() and TH.OK.search(comm[i - 1])):
+                    continue
+                if TH.HEX.search(c) or TH.HEXSHORT.search(c) or TH.CSSFN.search(c) or TH.COLCALL.search(c) or (TH.HEXNUM.search(c) and TH.COLWORD.search(c)):
+                    mine.append(Finding(port, rel, i + 1, "colour", "fix", c.strip(), f"hard-coded colour: {clip(c.strip(), 70)}",
+                                        "a tone (ui::toned / badge tone) or the theme's accent/text/muted/danger/link; `// ytheme-ok why` if it is data"))
+        out.extend(x for x in mine if not (x.line - 1 in ok_lines))
+
+
+def thumbnail(code, m, var):
+    """width AND height set for this variable to different numbers = a real picture's box (a thumbnail), not an avatar."""
+    nums = {}
+    for mm in re.finditer(r'\b%s\s*\[\s*"(width|height)"\s*\]\s*=\s*(?:json!\()?\s*(\d+)' % re.escape(var), code):
+        nums.setdefault(mm.group(1), int(mm.group(2)))
+    return "width" in nums and "height" in nums and nums["width"] != nums["height"]
+
+
+def lint_colours_json(port, pdir, rules, out):
+    if "colour" not in rules:
+        return
+    rel_dir = f"{port}"
+    for dp, dn, fn in os.walk(pdir):
+        dn[:] = [d for d in dn if d not in ("target", "tests", "src", "rust", "pdk", "node_modules", ".git")]
+        for f in fn:
+            if f.endswith(".css") or f == "yapfast-plugin.json":
+                p = os.path.join(dp, f)
+                text = open(p, encoding="utf-8", errors="replace").read()
+                hits = TH.lint_css(p, text) if f.endswith(".css") else TH.lint_json(p, text, True)
+                rel = os.path.join(rel_dir, os.path.relpath(p, pdir))
+                for ln, rule, snip in hits:
+                    if rule == "colour" and not TH.allowed_by_file(rel, "colour", ALLOW_THEME):
+                        out.append(Finding(port, rel, ln, "colour", "fix", snip, f"hard-coded colour: {clip(snip, 70)}", "a theme colour, not a literal"))
+
+
+# ---- driver ------------------------------------------------------------------------------------------------------------
+def lint_port(pdir, rules):
+    pdir = os.path.abspath(pdir)
+    port = os.path.basename(pdir)
+    out = []
+    try:
+        own = own_name_words(json.load(open(os.path.join(pdir, "yapfast-plugin.json"), encoding="utf-8")))
+    except (OSError, ValueError):
+        own = set()
+    lint_manifest(port, pdir, rules, out)
+    lint_portjson(port, pdir, rules, out)
+    lint_rust(port, pdir, rules, out, own)
+    lint_colours_json(port, pdir, rules, out)
+    keep, seen = [], set()
+    for x in out:
+        if allowed(x.file, x.rule, x.text):
+            continue
+        k = (x.file, x.line, x.rule, x.text)
+        if k in seen:
+            continue
+        seen.add(k)
+        keep.append(x)
+    keep.sort(key=lambda x: (x.file, x.line, x.rule))
+    return keep
+
+
+def plugin_folders(base):
+    """Plugin folders (a yapfast-plugin.json inside) at BASE: BASE itself, its children, or BASE/plugins/*."""
+    if os.path.isfile(os.path.join(base, "yapfast-plugin.json")):
+        return [base]
+    kids = [os.path.join(base, d) for d in sorted(os.listdir(base)) if os.path.isfile(os.path.join(base, d, "yapfast-plugin.json"))]
+    if not kids and os.path.isdir(os.path.join(base, "plugins")):
+        pl = os.path.join(base, "plugins")
+        kids = [os.path.join(pl, d) for d in sorted(os.listdir(pl)) if os.path.isfile(os.path.join(pl, d, "yapfast-plugin.json"))]
+    return kids
+
+
+def default_base():
+    conf = os.path.join(BIN, "..", "lib", "devkit.py")
+    try:
+        out = subprocess.run([sys.executable, "-I", conf, "get", "plugin_dir"], capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        out = ""
+    return out or "."
+
+
+def find_ports(args, all_repo):
+    dirs = []
+    if all_repo is not None:
+        dirs += plugin_folders(all_repo or default_base())
+    for a in args:
+        if os.path.isdir(a):
+            dirs.append(a)
+        else:
+            print(f"yport-lint: no such directory {a}", file=sys.stderr)
+            sys.exit(2)
+    return dirs
+
+
+def selftest():
+    cases = [  # (label, is Title Case)
+        ("Duplicate Category", True), ("Duplicate category", False), ("Copy RAW Message", True), ("Copy raw message", False),
+        ("Add or remove from DM's menu", False), ("Open in Discord", False), ("Do Not Disturb", False), ("Time in voice", False),
+        ("Ctrl + Shift", False), ("Show Embed", True), ("Play on Spotify", False), ("Jump To First Message", True),
+        ("\U0001f4ce Paperclip", False), ("30 Jul 2025", False), ("View Profile", True), ("Hide", False),
+    ]
+    bad = [(l, want) for l, want in cases if is_title_case(l) != want]
+    out = []
+    check_text("t", "f", 1, "Not checked against the real Discord", "x", out, False, set(RULES))
+    check_text("t", "f", 1, "Shows the server owner's crown", "x", out, False, set(RULES))
+    check_text("t", "f", 1, "The owner's own pull request #12", "x", out, False, set(RULES))
+    check_text("t", "f", 1, "Fast \u2014 and seamless", "x", out, False, set(RULES))
+    got = sorted(x.rule + ":" + x.msg.split(":")[0][:12] for x in out)
+    if len([x for x in out if x.rule == "note"]) != 2 or len([x for x in out if x.rule == "prose"]) != 2:
+        bad.append(("check_text", got))
+    def ok_of(src):
+        pairs = TH.strip_rust(src)
+        return sorted(ok_line_set([p[0] for p in pairs], [p[1] for p in pairs]))
+    L = ["let a = 1;", "// ylint-ok why", "let v = json!({", "  \"x\": \"A (b\",", "  \"y\": [1, 2],", "});", "let z = 2;"]
+    ok_cases = [
+        ("above multi-line", L, [1, 2, 3, 4, 5]),
+        ("end of statement", ["let a = 1;", "let v = json!({", "  \"x\": 1,", "}); // ylint-ok why", "let z = 2;"], [1, 2, 3]),
+        ("same line only", ["let a = f(); // ylint-ok", "let b = 2;"], [0]),
+        ("above fn is one line", ["// ylint-ok", "fn f() {", "  let a = 1;", "}"], [0, 1]),
+        ("block", ["a;", "// ylint-ok-start", "b;", "c;", "// ylint-ok-end", "d;"], [1, 2, 3, 4, 5]),
+    ]
+    for lab, src, want in ok_cases:
+        got = ok_of("\n".join(src))
+        if got != want:
+            bad.append((f"ok_line_set {lab}", got))
+    for what, want in bad:
+        print(f"yport-lint selftest FAIL: {what!r} expected {want!r}")
+    print("yport-lint selftest: " + ("ok" if not bad else f"{len(bad)} failed"))
+    return 1 if bad else 0
+
+
+def main(argv):
+    if argv[:1] == ["--selftest"]:
+        return selftest()
+    rules, fix_only, mode, args, all_repo = set(RULES), False, "list", [], None
+    it = iter(argv)
+    for a in it:
+        if a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        elif a == "--rule":
+            rules = set(next(it).split(","))
+        elif a == "--fix-only":
+            fix_only = True
+        elif a == "--summary":
+            mode = "summary"
+        elif a == "--brief":
+            mode = "brief"
+        elif a == "--json":
+            mode = "json"
+        elif a == "--all":
+            all_repo = ""
+        elif a.startswith("--all="):
+            all_repo = a[6:]
+        elif a.startswith("-"):
+            print(f"yport-lint: unknown option {a} (see --help)", file=sys.stderr)
+            return 2
+        else:
+            args.append(a)
+    if all_repo == "" and args and os.path.isdir(args[0]) and not os.path.isfile(os.path.join(args[0], "yapfast-plugin.json")):
+        all_repo = args.pop(0)
+    dirs = find_ports(args, all_repo)
+    if not dirs:
+        print("usage: yport-lint [options] PLUGIN_DIR... | --all [DIR]   (see --help)", file=sys.stderr)
+        return 2
+    allf = []
+    for d in dirs:
+        fs = lint_port(d, rules)
+        if fix_only:
+            fs = [x for x in fs if x.sev == "fix"]
+        allf += fs
+    fixes = [x for x in allf if x.sev == "fix"]
+    if mode == "json":
+        print(json.dumps([{k: getattr(x, k) for k in Finding.__slots__} for x in allf], indent=1))
+    elif mode == "brief":
+        if allf:
+            by = {}
+            for x in allf:
+                by.setdefault(x.rule, [0, 0])[0 if x.sev == "fix" else 1] += 1
+            print("lint: " + ", ".join(f"{v[0] + v[1]} {r}" + ("" if v[1] == 0 else f" ({v[1]} tidy)") for r, v in sorted(by.items())))
+    elif mode == "summary":
+        per = {}
+        for x in allf:
+            per.setdefault(x.port, {}).setdefault(x.rule, 0)
+            per[x.port][x.rule] += 1
+        for p in sorted(per, key=lambda k: -sum(per[k].values())):
+            print(f"{p}: " + ", ".join(f"{r} {n}" for r, n in sorted(per[p].items())))
+        tot = {}
+        for x in allf:
+            tot.setdefault(x.rule, [0, 0])[0 if x.sev == "fix" else 1] += 1
+        print(f"{len(per)} of {len(dirs)} plugins with findings: " + ", ".join(f"{r} {a} fix + {b} tidy" for r, (a, b) in sorted(tot.items())))
+    else:
+        for x in allf:
+            print(x.row())
+        if len(dirs) > 1 or allf:
+            print(f"{len(allf)} finding(s) ({len(fixes)} to fix) in {len({x.port for x in allf})} of {len(dirs)} plugin(s)", file=sys.stderr)
+    return 1 if fixes else 0
+
+
+if __name__ == "__main__":
+    rc = main(sys.argv[1:])
+    save_cache()
+    sys.exit(rc)

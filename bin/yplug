@@ -1,0 +1,901 @@
+#!/usr/bin/env python3
+"""yplug: check a Yapfast plugin in a prebuilt sandbox, in seconds, with no Rust rebuild of the app.
+
+  yplug setup [--tree DIR] [--ref URL REF] [--no-build]   once: get the pinned Yapfast base, apply the sandbox patch, build the sandbox
+  yplug check PLUGIN_DIR [SCENARIO.yml] [--shots DIR] [--themes dark,light] [--theme ID]
+              [--no-build] [--consent allow|deny] [--json] [--timeout S] [--keep]
+  yplug all [DIR] [--jobs N] [--only a,b] [--out DIR] [--no-build]    every plugin folder under DIR
+  yplug build PLUGIN_DIR           build the module and leave it where the manifest names it (plugin.wasm)
+  yplug scenario PLUGIN_DIR        print the smoke scenario the manifest gives
+  yplug rebuild [--base REF]       rebuild the sandbox binary after the Yapfast checkout or yplug.rs changed
+  yplug status                     which Yapfast commit the sandbox binary was built from
+  yplug watch PLUGIN_DIR [SCENARIO.yml] [--themes dark,light] [--out DIR] [--release]
+                                   ONE window kept open on the fixture: every save of the plugin's
+                                   source rebuilds only its wasm (fast profile), reloads it in the window,
+                                   replays the steps up to the scenario's shots, rewrites the pictures
+  yplug settings PLUGIN_DIR        the settings page the manifest alone makes, dark + light (no wasm run)
+  `check --shots DIR` also writes `<shot>.side.png` (original | ours) when the plugin has refs/ref-*.png,
+  and prints size / clipping FLAGS
+
+The sandbox is the real iced window (headless, iced_test, same tiny-skia renderer as the look
+shots), the real plugin helper and core, on a busy fake-account fixture, as a signed-in Discord
+account whose backend is a recorder. Nothing reaches the network or the desktop.
+Config: devkit.conf (see devkit.conf.example); README.md has the whole picture.
+"""
+import argparse
+import concurrent.futures as cf
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path.insert(0, str(ROOT / "lib"))
+import devkit  # noqa: E402  (config: devkit.conf, state dir, build helpers)
+
+CFG = devkit.load()
+YDIR = ROOT / "sandbox"                       # yplug.rs, pics.py, watch.py, fonts-lean.conf
+STATE = CFG.state
+BIN = STATE / "sandbox"                       # <sha>/ with the sandbox binary + helper, `current` symlink
+WT = CFG.yapfast_dir                          # the Yapfast checkout the sandbox is built from (patched)
+WASM_TARGET = STATE / "wasm-target"
+FIXED_NOW_MS = "1795947360000"
+
+# ------------------------------------------------------------------------------------------ util
+
+def die(msg, code=2):
+    print(f"yplug: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def mem_available_mb():
+    for line in open("/proc/meminfo"):
+        if line.startswith("MemAvailable"):
+            return int(line.split()[1]) // 1024
+    return 0
+
+
+def current():
+    cur = BIN / "current"
+    if not cur.exists():
+        die("no sandbox binary yet: run `yplug rebuild` once")
+    meta = json.loads((cur / "meta.json").read_text())
+    if os.environ.get("YPLUG_BINARY"):
+        meta = dict(meta, binary=os.environ["YPLUG_BINARY"])
+    if os.environ.get("YPLUG_HELPER"):
+        meta = dict(meta, helper=os.environ["YPLUG_HELPER"])
+    return cur, meta
+
+
+def crate_name(port_dir: Path):
+    """The wasm file stem cargo writes for this plugin ([lib] or [package] name, dashes as underscores)."""
+    cdir = devkit.cargo_dir(port_dir)
+    return devkit.crate_name(cdir) if cdir else port_dir.name.replace("-", "_")
+
+
+def remap_flags(root: Path):
+    """Keeps the build machine's folders out of the module (it is a file people share)."""
+    home = str(Path.home())
+    cargo_home = os.environ.get("CARGO_HOME", f"{home}/.cargo")
+    rustup_home = os.environ.get("RUSTUP_HOME", f"{home}/.rustup")
+    return (f"--remap-path-prefix={root}=/plugin --remap-path-prefix={cargo_home}=/cargo "
+            f"--remap-path-prefix={rustup_home}=/rustup --remap-path-prefix={home}=/home")
+
+
+def wasm_target_for(port_dir: Path, name="wasm-target"):
+    """One cargo target dir per plugin folder, under the state dir (a plugin's pdk copy is its own crate)."""
+    tag = hashlib.sha1(str(Path(port_dir).resolve()).encode()).hexdigest()[:8]
+    return STATE / name / f"{Path(port_dir).resolve().name}-{tag}"
+
+
+def build_wasm(port_dir: Path, quiet=True, extra_env=None, target=None):
+    """Builds the plugin's module. Returns (ok, seconds, error text, wasm path).
+
+    Order: PLUGIN_BUILD_CMD from devkit.conf (run in the folder); else a Cargo project (the template's rust/ folder
+    or the folder itself) built with `cargo build --release --target wasm32-unknown-unknown` in a target dir of its
+    own; else no build (the manifest's wasm file is used as it is)."""
+    port_dir = Path(port_dir).resolve()
+    manifest = json.loads((port_dir / "yapfast-plugin.json").read_text())
+    named = port_dir / manifest.get("wasm", "plugin.wasm")
+    t = time.time()
+    if CFG.plugin_build_cmd:
+        r = subprocess.run(CFG.plugin_build_cmd, shell=True, cwd=port_dir, capture_output=True, text=True)
+        secs = time.time() - t
+        if r.returncode != 0:
+            return False, secs, (r.stderr or r.stdout)[-2000:], None
+        return True, secs, "", named
+    cdir = devkit.cargo_dir(port_dir)
+    if cdir is None:
+        return True, 0.0, "", named
+    target = Path(target or wasm_target_for(port_dir))
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target), RUSTFLAGS=remap_flags(cdir))
+    env.pop("RUSTC_WRAPPER", None)
+    env.update(extra_env or {})
+    args = ["cargo", "build", "--release", "--target", "wasm32-unknown-unknown", "--message-format=short"]
+    r = subprocess.run(args, cwd=cdir, env=env, capture_output=True, text=True)
+    secs = time.time() - t
+    if r.returncode != 0:
+        errs = [l for l in r.stderr.splitlines() if "error" in l or "-->" in l][:30]
+        hint = ""
+        if re.search(r"can't find crate for `(std|core)`", r.stderr):
+            hint = "\n(the wasm32 target is probably missing: rustup target add wasm32-unknown-unknown)"
+        return False, secs, ("\n".join(errs) or r.stderr[-2000:]) + hint, None
+    wasm = target / "wasm32-unknown-unknown/release" / (devkit.crate_name(cdir) + ".wasm")
+    if not wasm.is_file():
+        return False, secs, f"cargo built, but {wasm} is not there (a cdylib crate named {devkit.crate_name(cdir)}?)", None
+    return True, secs, "", wasm
+
+# ------------------------------------------------------------------------------------------ scenarios
+
+def sample_arg(opt):
+    t = opt.get("type", "string")
+    if t in ("integer", "number"):
+        return "2"
+    if t == "boolean":
+        return "true"
+    if t in ("user", "mentionable"):
+        return "@Marcus"
+    if t == "channel":
+        return "#general"
+    if opt.get("choices"):
+        c = opt["choices"][0]
+        return str(c.get("value", c.get("name", "a"))) if isinstance(c, dict) else str(c)
+    return "hello world"
+
+
+MENU_OF = {"message": "last-other", "user": "Marcus", "user_profile": "Marcus", "image": "picture"}
+
+
+def default_scenario(manifest):
+    """A smoke run every port gets with zero writing: its menus, commands, slots, settings, events,
+    then off (leftovers), on, off."""
+    steps = [{"op": "note", "text": "auto scenario from the manifest"}]
+    on = [a for a in manifest.get("activation", {}).get("on", [])]
+    for menu in manifest.get("menus", [])[:8]:
+        target = menu.get("target", "message")
+        if target in ("stream", "game", "forum_tag"):
+            continue
+        tgt = "user" if target == "user_profile" else target
+        steps.append({"op": "menu", "target": tgt, "of": MENU_OF.get(target, ""), "row": menu.get("label", ""), "optional": True})
+        steps.append({"op": "key", "key": "escape", "optional": True})
+    for cmd in manifest.get("commands", [])[:4]:
+        opts = {o["name"]: sample_arg(o) for o in cmd.get("options", []) if o.get("required")}
+        steps.append({"op": "command", "name": cmd["name"], "options": opts, "optional": True})
+    # Whatever it draws on a message's hover bar, and the composer's buttons.
+    steps.append({"op": "hover", "of": "last-other", "button": "", "optional": True})
+    steps.append({"op": "press", "slot": "composer", "button": "", "optional": True})
+    for ev in ("message_create", "message_update", "message_delete", "reaction_add", "typing", "presence"):
+        if f"event:{ev}" in on:
+            step = {"op": "event", "kind": ev}
+            if ev == "message_create":
+                step.update(author="Marcus", body="yplug says hi <@1400000000000000001> :)")
+            elif ev in ("message_update", "message_delete", "reaction_add"):
+                step["of"] = "last-other"
+                if ev == "message_update":
+                    step["body"] = "edited by yplug"
+            steps.append(step)
+    if any(h.startswith("hook:message_pre_send") or h == "message_pre_send" for h in on) or \
+            "message_pre_send" in json.dumps(manifest.get("hooks", "")):
+        steps.append({"op": "send", "text": "yplug hello @Marcus"})
+    flips = [s for s in manifest.get("settings", []) if s.get("type") == "bool"][:3]
+    for s in flips:
+        steps.append({"op": "setting", "key": s["key"], "value": not s.get("default", False), "optional": True})
+    for s in flips:
+        steps.append({"op": "setting", "key": s["key"], "value": bool(s.get("default", False)), "optional": True})
+    steps += [{"op": "disable"}, {"op": "enable"}, {"op": "wait", "ms": 300}, {"op": "disable"},
+              {"op": "assert", "no_fault": True, "no_leftovers": True}]
+    return {"room": "general", "steps": steps}
+
+
+def load_scenario(path, manifest):
+    if not path:
+        data = default_scenario(manifest)
+        for s in data["steps"]:
+            if s.get("op") == "command" and "options" in s:
+                parts = [f'{k}="{v}"' if " " in str(v) else f"{k}={v}" for k, v in (s.pop("options") or {}).items()]
+                s["args"] = " ".join(parts)
+        return data
+    import yaml
+    data = yaml.safe_load(Path(path).read_text())
+    if isinstance(data, list):
+        data = {"steps": data}
+    # Shorthand: `- send: hi` == `- {op: send, text: hi}`
+    steps = []
+    short = {"open": "room", "send": "text", "type": "text", "wait": "ms", "theme": "name", "shot": "name",
+             "click": "text", "doubleclick": "text", "key": "key", "note": "text"}
+    for s in data.get("steps", []):
+        if isinstance(s, str):
+            s = {"op": s}
+        elif "op" not in s and len(s) >= 1:
+            (k, v), *rest = s.items()
+            if isinstance(v, dict):
+                s = dict(v, op=k, **dict(rest))
+            elif k in short:
+                s = dict({"op": k, short[k]: v}, **dict(rest))
+            elif k == "assert":
+                s = dict({"op": "assert"}, **(v if isinstance(v, dict) else {}))
+            else:
+                s = dict({"op": k}, **dict(rest))
+        steps.append(s)
+    for s in steps:
+        if s.get("op") == "command" and "options" in s:
+            # Yapfast's typed syntax: /name key=value key="two words"
+            parts = [f'{k}="{v}"' if " " in str(v) else f"{k}={v}" for k, v in (s.pop("options") or {}).items()]
+            s["args"] = " ".join(parts + ([s["args"]] if s.get("args") else []))
+    if data.get("smoke"):
+        steps = default_scenario(manifest)["steps"][:-5] + steps
+    data["steps"] = steps
+    return data
+
+# ------------------------------------------------------------------------------------------ lints
+
+LINTS = [
+    (re.compile(r"<@!?&?discord:"), "FAIL", "a Yapfast person id (discord:) inside a Discord mention"),
+    (re.compile(r"<#discord:"), "FAIL", "a Yapfast room id inside a channel mention"),
+    (re.compile(r"(?<![\w/])discord:(?:@me:)?\d{6,}"), "FAIL", "a Yapfast id (discord:...) in text Discord or the user gets"),
+    (re.compile(r"(?<![\w/])d:\d{15,}"), "FAIL", "a Yapfast message id (d:<snowflake>) in text"),
+    (re.compile(r"(?<![\w/])n:\d{15,}"), "FAIL", "an own row's nonce id (n:...) in text"),
+    (re.compile(r"(?<!channels/)(?<![\w/])@me:\d"), "WARN", "an @me room id outside a link path"),
+]
+
+
+# What a plugin folder holds that the app never needs: sources, build output, the plugin's own tests and notes.
+COPY_IGNORE = shutil.ignore_patterns("src", "rust", "pdk", "target", "*.rs", "Cargo.toml", "Cargo.lock", "README*", "tests",
+                                     "refs", ".git", "node_modules", "yplug.yml", ".cargo")
+
+
+def lint_text(where, text):
+    """The first (most specific) lint that matches, once per place."""
+    if not isinstance(text, str) or not text:
+        return []
+    for rx, level, why in LINTS:
+        m = rx.search(text)
+        if m:
+            return [(level, where, why, text[max(0, m.start() - 20): m.end() + 30])]
+    return []
+
+# ------------------------------------------------------------------------------------------ asserts
+
+def evaluate(assertion, record, wire_so_far, report):
+    """Returns a list of failure strings for one assert step."""
+    fails = []
+    ui = ""
+    try:
+        ui = Path(record["ui_dump"]).read_text()
+    except Exception:
+        pass
+    state = record.get("state") or {}
+    # What Discord gets as text: message bodies, notes, REST lines (not the plugin asks' room ids).
+    sent = [w for w in wire_so_far if w.get("op") not in ("plugin_ask",)]
+    wire_text = "\n".join(str(w.get(k, "")) for w in sent for k in ("content", "note", "rest", "key", "status"))
+    asks_text = json.dumps([w for w in wire_so_far if w.get("op") == "plugin_ask"], ensure_ascii=False)
+
+    def want(cond, msg):
+        if not cond:
+            fails.append(msg)
+    for key, val in assertion.items():
+        if key in ("op", "optional", "text"):
+            continue
+        if key == "wire_contains":
+            want(val in wire_text, f"wire has no {val!r}")
+        elif key == "wire_not_contains":
+            want(val not in wire_text, f"wire has {val!r}")
+        elif key == "ask_contains":
+            want(val in asks_text, f"no plugin ask holds {val!r}")
+        elif key == "wire_count":
+            sends = [w for w in wire_so_far if w.get("op") == "send"]
+            want(len(sends) == val, f"{len(sends)} sends, wanted {val}")
+        elif key == "ui_contains":
+            want(val in ui, f"screen has no {val!r}")
+        elif key == "ui_not_contains":
+            want(val not in ui, f"screen still shows {val!r}")
+        elif key == "draft_contains":
+            want(val in (state.get("draft") or "") or val in (state.get("composer") or ""), f"draft {state.get('draft')!r} lacks {val!r}")
+        elif key == "draft_equals":
+            want(state.get("draft") == val or state.get("composer") == val, f"draft {state.get('draft')!r} != {val!r}")
+        elif key == "clipboard_contains":
+            clip = [c for r in report["steps"][: record["index"] + 1] for c in r.get("clipboard", [])]
+            want(any(val in c for c in clip), f"clipboard {clip!r} lacks {val!r}")
+        elif key == "slot_contains":
+            for slot, text in val.items():
+                want(text in json.dumps(state.get("slots", {}).get(slot, []), ensure_ascii=False), f"slot {slot} lacks {text!r}")
+        elif key == "slot_not_contains":
+            for slot, text in val.items():
+                want(text not in json.dumps(state.get("slots", {}).get(slot, []), ensure_ascii=False), f"slot {slot} still has {text!r}")
+        elif key == "slot_empty":
+            want(not (state.get("slots") or {}).get(val), f"slot {val} still drawn: {(state.get('slots') or {}).get(val)}")
+        elif key == "decoration_not_contains":
+            want(val not in json.dumps(state.get("decorations", []), ensure_ascii=False), f"a decoration still says {val!r}")
+        elif key == "decoration_count":
+            want(len(state.get("decorations") or []) == val, f"{len(state.get('decorations') or [])} decorations, wanted {val}")
+        elif key == "decoration_contains":
+            want(val in json.dumps(state.get("decorations", []), ensure_ascii=False), f"no decoration says {val!r}")
+        elif key == "net_contains":
+            nets = [n for r in report["steps"][: record["index"] + 1] for n in r.get("net", [])]
+            want(any(val in n.get("url", "") for n in nets), f"no request to {val!r}")
+        elif key == "ui_added_contains":
+            shown = [x for r in report["steps"][: record["index"] + 1] for x in r.get("ui_added", [])]
+            want(any(val in str(x) for x in shown), f"nothing shown with {val!r} (new text: {shown[-6:]!r})")
+        elif key == "sounds_contains":
+            heard = [x for r in report["steps"][: record["index"] + 1] for x in r.get("sounds", [])]
+            want(any(val in x for x in heard), f"sounds {heard!r} lack {val!r}")
+        elif key == "sounds_count":
+            heard = [x for r in report["steps"][: record["index"] + 1] for x in r.get("sounds", [])]
+            want(len(heard) == val, f"{len(heard)} sounds, wanted {val}")
+        elif key == "overlay":
+            want(bool(state.get("overlay")) == bool(val), f"overlay is {state.get('overlay')}, wanted {'one' if val else 'none'}")
+        elif key == "no_fault":
+            bad = [r for r in report["steps"][: record["index"] + 1] if "Faulted" in str(r.get("plugin_status")) or "Suspended" in str(r.get("plugin_status"))]
+            want(not bad, f"plugin faulted: {bad[0]['plugin_status'] if bad else ''}")
+        elif key == "no_leftovers":
+            left = [l for r in report["steps"][: record["index"] + 1] if r.get("op") == "disable" for l in r.get("leftovers", [])]
+            want(not left, f"left after disable: {left}")
+        else:
+            fails.append(f"unknown assert {key}")
+    return fails
+
+# ------------------------------------------------------------------------------------------ check
+
+def assets_dir():
+    """Pictures for the fake accounts: FIXTURE_ASSETS if set, else an empty folder (pictures stay blank)."""
+    if CFG.fixture_assets and Path(CFG.fixture_assets).is_dir():
+        return str(CFG.fixture_assets)
+    empty = STATE / "no-fixture-assets"
+    empty.mkdir(parents=True, exist_ok=True)
+    return str(empty)
+
+
+def sandbox_env(tmp: Path, meta):
+    env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")}
+    run = tmp / "xdg"
+    run.mkdir(exist_ok=True, mode=0o700)
+    env.update(
+        YAPFAST_PLUGINS=meta["helper"],
+        YAPFAST_FIXTURE_ASSETS=assets_dir(),
+        YAPFAST_FIXTURE_NOW_MS=FIXED_NOW_MS,
+        FONTCONFIG_FILE=os.environ.get("YPLUG_FONTS") or str(YDIR / "fonts-lean.conf"),
+        PIPEWIRE_REMOTE="/nonexistent", PULSE_SERVER="unix:/nonexistent",
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent/yplug-bus",
+        XDG_RUNTIME_DIR=str(run), BROWSER="true", RUST_BACKTRACE="1",
+        YAPFAST_LOG=env.get("YAPFAST_LOG", "warn"),
+    )
+    return env
+
+
+def run_check(port_dir, scenario_path=None, shots=None, themes=("dark",), theme=None, build=True,
+              consent="deny", timeout=120, keep=False, report_dir=None, load="installed",
+              scenario_data=None, baseline=None, compare=True):
+    """Runs one port; returns (summary dict, text report)."""
+    t0 = time.time()
+    port_dir = Path(port_dir).resolve()
+    manifest_path = port_dir / "yapfast-plugin.json"
+    if not manifest_path.is_file():
+        return {"port": port_dir.name, "result": "ERROR", "why": "no yapfast-plugin.json"}, f"{port_dir}: no manifest"
+    manifest = json.loads(manifest_path.read_text())
+    cur, meta = current()
+    timings = {}
+    # 1. the wasm
+    wasm = port_dir / manifest.get("wasm", "plugin.wasm")
+    if build:
+        ok, secs, err, built = build_wasm(port_dir)
+        timings["wasm_s"] = round(secs, 1)
+        if not ok:
+            return {"port": port_dir.name, "result": "BUILD", "why": err.splitlines()[0] if err else "build failed"}, f"wasm build failed:\n{err}"
+        wasm = built
+    if not wasm.is_file():
+        return {"port": port_dir.name, "result": "ERROR", "why": f"no module {wasm}"}, f"no module {wasm}"
+    # 2. a throwaway plugin folder and data dir
+    tmp = Path(tempfile.mkdtemp(prefix=f"yplug-{port_dir.name}-"))
+    plug = tmp / "plugin"
+    shutil.copytree(port_dir, plug, ignore=COPY_IGNORE)
+    (plug / manifest.get("wasm", "plugin.wasm")).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(wasm, plug / manifest.get("wasm", "plugin.wasm"))
+    scen = scenario_data if scenario_data is not None else load_scenario(scenario_path, manifest)
+    tag = Path(scenario_path).stem if scenario_path else "smoke"
+    out = (Path(report_dir) if report_dir else tmp) / f"{port_dir.name}.{tag}.report.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    spec = {
+        "plugin_dir": str(plug), "out": str(out), "room": scen.get("room", "general"),
+        "steps": scen["steps"], "consent": scen.get("consent", consent), "net": scen.get("net", {}),
+        "discord_answers": scen.get("discord_answers", {}), "themes": list(scen.get("themes", themes)),
+        "theme": scen.get("theme", theme), "shots": str(Path(shots).resolve()) if shots else None,
+        "shot_every_step": bool(shots) and not any(s.get("op") == "shot" for s in scen["steps"]) if scenario_data is None else False,
+        "baseline": (bool(shots) and compare) if baseline is None else bool(baseline and shots),
+        "settle_ms": scen.get("settle_ms", 250), "load": scen.get("load", load),
+        "w": scen.get("w", 1240), "h": scen.get("h", 800),
+    }
+    (tmp / "spec.json").write_text(json.dumps(spec, indent=1))
+    env = sandbox_env(tmp, meta)
+    env["YPLUG_SPEC"] = str(tmp / "spec.json")
+    t1 = time.time()
+    try:
+        r = subprocess.run([meta["binary"], "tests::yplug::yplug_run", "--ignored", "--exact", "--nocapture", "--test-threads=1"],
+                           env=env, cwd=tmp, capture_output=True, text=True, timeout=timeout)
+        rc, stdout, stderr = r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired as e:
+        rc, stdout, stderr = -9, (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or ""), "timeout"
+    timings["sandbox_s"] = round(time.time() - t1, 1)
+    (tmp / "sandbox.log").write_text(stdout + "\n--- stderr\n" + stderr)
+    if not out.is_file():
+        tail = "\n".join((stdout + stderr).splitlines()[-25:])
+        summary = {"port": port_dir.name, "result": "CRASH", "why": f"sandbox exit {rc}", "log": str(tmp / "sandbox.log"), **timings}
+        return summary, f"sandbox crashed (exit {rc}); log {tmp / 'sandbox.log'}\n{tail}"
+    report = json.loads(out.read_text())
+    text, summary = render(report, port_dir.name, manifest, timings, t0)
+    summary["report"] = str(out)
+    summary["log"] = str(tmp / "sandbox.log")
+    if shots and compare:
+        # the pictures: side-by-side with the original, size and clipping flags (advice, never a failure)
+        try:
+            pics = _load_module("pics")
+            res = pics.compare_shots(shots, port_dir if (port_dir / "yapfast-plugin.json").is_file() and port_dir.name != "port" else None, themes)
+            summary["flags"] = len(res["flags"])
+            summary["sides"] = res["sides"]
+            text += "\nPICTURES " + str(Path(shots).resolve()) + "\n" + "\n".join("  " + l for l in pics.render(res, port_dir))
+        except Exception as e:  # a picture check must never sink a check
+            text += f"\nPICTURES check could not run: {e!r}"
+    if not keep and not report_dir:
+        pass  # the report and dumps stay in tmp (RAM) for reading; /tmp is wiped on reboot
+    return summary, text
+
+
+def render(report, port, manifest, timings, t0):
+    steps = report["steps"]
+    lines, lints, wire_all, fails, skips = [], [], [], [], []
+    passed = 0
+    prev_slots, prev_decor, last_draft, prev_notice = {}, None, "", None
+    for rec in steps:
+        step = rec.get("step") or {}
+        op = rec["op"]
+        optional = step.get("optional")
+        wire_all += rec.get("wire", [])
+        status = "ok"
+        extra = []
+        if not rec["ok"]:
+            status = "skip" if optional else "FAIL"
+            (skips if optional else fails).append(f"{rec['index']:02} {op}: {rec['error']}")
+            extra.append(str(rec["error"])[:160])
+        if op == "assert":
+            fs = evaluate(step, rec, wire_all, report)
+            if fs:
+                status = "FAIL"
+                fails += [f"{rec['index']:02} assert: {f}" for f in fs]
+                extra += fs
+        for w in rec.get("wire", []):
+            if w.get("op") in ("other", "discord (other)"):
+                continue
+            extra.append(f"WIRE {w.get('op')} {w.get('rest', '')} {json.dumps(w.get('content', w.get('ask', '')), ensure_ascii=False)[:200]}")
+            for key in ("content", "note"):
+                lints += lint_text(f"step {rec['index']:02} wire {w.get('op')}", w.get(key))
+            if op == "command" and w.get("op") == "send" and str(w.get("content", "")).startswith("/"):
+                lints.append(("WARN", f"step {rec['index']:02} command", "no plugin claimed it: it went to Discord as text (typed options are key=value)", w["content"][:80]))
+        for c in rec.get("clipboard", []):
+            extra.append(f"CLIPBOARD {c[:160]!r}")
+            lints += lint_text(f"step {rec['index']:02} clipboard", c)
+        st = rec.get("state") or {}
+        if st.get("draft", "") != last_draft:
+            last_draft = st.get("draft", "")
+            extra.append(f"DRAFT {last_draft[:160]!r}")
+            lints += lint_text(f"step {rec['index']:02} composer draft", last_draft)
+        for n in rec.get("net", []):
+            extra.append(f"NET {n['method']} {n['url'][:140]} ({n['answered']})")
+        for c in rec.get("consents", []):
+            extra.append(f"ASKED {c}")
+        for a in rec.get("alerts", []):
+            extra.append(f"NOTIFY {a[:140]}")
+        if rec.get("said") and isinstance(rec["said"], dict):
+            for k, v in rec["said"].items():
+                if k == "rows_on_screen":
+                    continue
+                extra.append(f"{k} {json.dumps(v, ensure_ascii=False)[:200]}")
+        if rec.get("state_changed"):
+            slots = st.get("slots") or {}
+            for slot, cells in slots.items():
+                if prev_slots.get(slot) != cells:
+                    extra.append(f"SLOT {slot}: {'; '.join(cells)[:220]}")
+            for slot in prev_slots:
+                if slot not in slots:
+                    extra.append(f"SLOT {slot}: (cleared)")
+            prev_slots = slots
+            if st.get("decorations") != prev_decor and st.get("decorations"):
+                extra.append(f"DECOR {len(st['decorations'])}: {json.dumps(st['decorations'][-1], ensure_ascii=False)[:220]}")
+            prev_decor = st.get("decorations")
+            if st.get("overlay"):
+                extra.append(f"OVERLAY {st['overlay']}")
+            if st.get("notice") and st.get("notice") != prev_notice and "is loaded from" not in st["notice"]:
+                extra.append(f"NOTICE {st['notice'][:160]!r}")
+            prev_notice = st.get("notice")
+            if st.get("leaving"):
+                extra.append(f"OPEN-LINK ASK {st['leaving'][:160]}")
+        added = [t for t in rec.get("ui_added", []) if len(t) < 90][:8]
+        if added and op not in ("open", "theme"):
+            extra.append("UI+ " + " | ".join(added)[:240])
+        for l in rec.get("log", []):
+            if "Error" in l or "Warn" in l or "error" in l:
+                extra.append(f"LOG {l[:200]}")
+        if "Faulted" in str(rec.get("plugin_status")) or "Suspended" in str(rec.get("plugin_status")):
+            status = "FAIL"
+            fails.append(f"{rec['index']:02} {op}: plugin {rec['plugin_status']}")
+            extra.append(f"STATUS {rec['plugin_status']}")
+        if op == "disable":
+            left = rec.get("leftovers", [])
+            if left:
+                status = "FAIL"
+                fails.append(f"{rec['index']:02} disable: left on screen: {left}")
+                extra.append(f"LEFTOVERS {left}")
+            else:
+                extra.append("leftovers: none")
+        if status == "ok":
+            passed += 1
+        label = op
+        if op == "menu":
+            label = f"menu {step.get('target')} > {step.get('row')}"
+        elif op in ("send", "type"):
+            label = f"{op} {step.get('text', '')!r}"[:40]
+        elif op == "command":
+            label = f"/{step.get('name')} {step.get('args', '')}"[:40]
+        elif op == "event":
+            label = f"event {step.get('kind')}"
+        elif op == "hover":
+            label = f"hover {step.get('of')} [{step.get('button')}]"
+        elif op == "press":
+            label = f"press {step.get('slot')} [{step.get('button')}]"
+        elif op == "setting":
+            label = f"setting {step.get('key')}={step.get('value')}"
+        elif op == "load":
+            label = f"load ({rec.get('plugin_status')})"
+        lines.append(f"  {rec['index']:02} {label[:38]:38} {status:4} {rec['ms']:5}ms")
+        lines += [f"       {e}" for e in extra[:14]]
+    for level, where, why, snippet in lints:
+        if level == "FAIL":
+            fails.append(f"LINT {where}: {why}")
+    tm = report["timing_ms"]
+    result = "FAIL" if fails else "PASS"
+    head = (f"yplug {port} ({report['plugin']}): {result}  {passed}/{len(steps)} steps ok, {len(fails)} fail, {len(skips)} skipped"
+            f"   wasm {timings.get('wasm_s', '-')} s, sandbox {timings.get('sandbox_s')} s (start {tm['start']} ms, load {tm['load']} ms), all {time.time() - t0:.1f} s")
+    out = [head] + lines
+    if lints:
+        out.append("LINT")
+        out += [f"  {lvl} {where}: {why}: ...{snip}..." for lvl, where, why, snip in lints]
+    final = report.get("final_status", {})
+    if report.get("errors"):
+        out.append(f"ERRORS {report['errors']}")
+    out.append(f"final: {final.get('status')} enabled={final.get('enabled')}  leftovers at end: {report.get('leftovers_end') or 'none'}")
+    if fails:
+        out.append("FAILURES")
+        out += [f"  {f[:300]}" for f in fails]
+    summary = {"port": port, "result": result, "steps": len(steps), "passed": passed, "fails": len(fails),
+               "skipped": len(skips), "first_fail": fails[0][:200] if fails else "", "lints": len(lints),
+               "wire": len(wire_all), **timings}
+    return "\n".join(out), summary
+
+# ------------------------------------------------------------------------------------------ all
+
+def find_plugins(base):
+    """Plugin folders (a yapfast-plugin.json inside) at BASE: BASE itself, or its children, or BASE/plugins/*."""
+    base = Path(base).resolve()
+    if devkit.is_plugin_dir(base):
+        return [base]
+    kids = sorted(p for p in base.iterdir() if p.is_dir() and devkit.is_plugin_dir(p)) if base.is_dir() else []
+    if not kids and (base / "plugins").is_dir():
+        kids = sorted(p for p in (base / "plugins").iterdir() if p.is_dir() and devkit.is_plugin_dir(p))
+    return kids
+
+
+def run_all(args):
+    base = Path(args.dir or CFG.plugin_dir or ".")
+    ports = find_plugins(base)
+    if args.only:
+        wanted = set(args.only.split(","))
+        ports = [p for p in ports if p.name in wanted]
+    if not ports:
+        die(f"no plugin folders (a yapfast-plugin.json inside) under {base.resolve()}")
+    out = Path(args.out or (STATE / "runs" / time.strftime("%Y%m%d-%H%M%S"))).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    args.built = {}
+    if not args.no_build:
+        for p in ports:
+            ok, secs, err, wasm = build_wasm(p)
+            print(f"wasm: {p.name} {'built' if ok else 'FAILED'} in {secs:.0f} s" + ("" if ok else f":\n{err}"), flush=True)
+            if ok:
+                args.built[p] = wasm
+    jobs = args.jobs
+    results = []
+    with cf.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futs = {pool.submit(one_with_target, p, args, out): p for p in ports}
+        for f in cf.as_completed(futs):
+            s = f.result()
+            results.append(s)
+            print(f"{len(results):3}/{len(ports)} {s['port']:32} {s['result']:5} {s.get('sandbox_s', '-')!s:>5} s  {s.get('first_fail') or s.get('why', '')}"[:200], flush=True)
+    results.sort(key=lambda s: s["port"])
+    secs = time.time() - t0
+    counts = {}
+    for s in results:
+        counts[s["result"]] = counts.get(s["result"], 0) + 1
+    md = [f"# yplug all: {len(results)} plugins in {secs / 60:.1f} min, jobs {jobs}", "",
+          "  ".join(f"{k} {v}" for k, v in sorted(counts.items())), "",
+          "| port | result | scenarios | steps ok | fails | skipped | sandbox s | first failure |", "|---|---|---|---|---|---|---|---|"]
+    for s in results:
+        md.append(f"| {s['port']} | {s['result']} | {s.get('scenarios', '-')} | {s.get('passed', '-')}/{s.get('steps', '-')} | {s.get('fails', '-')} | {s.get('skipped', '-')} | {s.get('sandbox_s', '-')} | {(s.get('first_fail') or s.get('why', '')).replace('|', '/')[:160]} |")
+    (out / "SUMMARY.md").write_text("\n".join(md) + "\n")
+    (out / "summary.json").write_text(json.dumps(results, indent=1))
+    print("\n".join(md[:3]))
+    print(f"summary: {out / 'SUMMARY.md'}  reports: {out / 'reports'}/")
+    return 0 if all(s["result"] == "PASS" for s in results) else 1
+
+
+def custom_scenario(p):
+    for scen in (p / "yplug.yml",):
+        if scen.is_file():
+            return scen
+    return None
+
+
+RANK = {"PASS": 0, "FAIL": 1, "BUILD": 2, "ERROR": 3, "CRASH": 4}
+
+
+def one_with_target(p, args, out):
+    """The smoke run from the manifest, and the port's own scenario when it has one; the worse wins."""
+    texts, summaries = [], []
+    for scen in [None] + ([custom_scenario(p)] if custom_scenario(p) else []):
+        while mem_available_mb() < 1200:
+            time.sleep(2)
+        try:
+            summary, text = run_check_prebuilt(p, str(scen) if scen else None, args, out)
+        except Exception as e:
+            summary, text = {"port": p.name, "result": "ERROR", "why": repr(e)[:200]}, repr(e)
+        summary["scenario"] = scen.name if scen else "smoke"
+        texts.append(f"=== {summary['scenario']}\n{text}")
+        summaries.append(summary)
+    (out / "reports").mkdir(exist_ok=True)
+    (out / "reports" / f"{p.name}.txt").write_text("\n\n".join(texts))
+    worst = max(summaries, key=lambda s: RANK.get(s["result"], 5))
+    worst = dict(worst)
+    worst["scenarios"] = "+".join(s["scenario"] for s in summaries)
+    worst["sandbox_s"] = round(sum(s.get("sandbox_s", 0) or 0 for s in summaries), 1)
+    return worst
+
+
+def run_check_prebuilt(p, scen, args, out):
+    built = args.built.get(p) if not args.no_build else None
+    if built and Path(built).is_file():
+        manifest = json.loads((p / "yapfast-plugin.json").read_text())
+        tmp = Path(tempfile.mkdtemp(prefix=f"yplug-src-{p.name}-"))
+        stage = tmp / p.name
+        shutil.copytree(p, stage, ignore=COPY_IGNORE)
+        (stage / manifest.get("wasm", "plugin.wasm")).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(built, stage / manifest.get("wasm", "plugin.wasm"))
+        try:
+            return run_check(stage, scen, build=False, timeout=args.timeout, report_dir=out / "reports")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    return run_check(p, scen, build=False, timeout=args.timeout, report_dir=out / "reports")
+
+# ------------------------------------------------------------------------------------------ rebuild
+
+def sh(*args, cwd=None, check=True, env=None):
+    r = subprocess.run(list(args), cwd=cwd, text=True, capture_output=True, env=env)
+    if check and r.returncode != 0:
+        die(f"{' '.join(args)} failed:\n{r.stdout[-1500:]}\n{r.stderr[-1500:]}", 1)
+    return r.stdout.strip()
+
+
+PATCHED_MARKER = "crates/yapfast-core/src/application/preview_rich.rs"   # a file the sandbox patch adds
+
+
+def tree_is_patched(wt: Path):
+    return (wt / PATCHED_MARKER).is_file()
+
+
+def setup(args):
+    """The Yapfast checkout at the pin with the sandbox patch applied, then the sandbox binary."""
+    cmd = [str(ROOT / "scripts/pinned-tree.sh")]
+    if args.tree:
+        cmd += ["--tree", str(Path(args.tree).resolve())]
+        tree = Path(args.tree).resolve()
+    else:
+        cmd += [str(WT)]
+        tree = WT
+    if args.ref:
+        cmd[1:1] = ["--ref", args.ref[0], args.ref[1]]
+    if args.three_way:
+        cmd.append("--3way")
+    r = subprocess.run(cmd)
+    if r.returncode != 0:
+        die("could not get a patched Yapfast tree (message above)", r.returncode)
+    if args.no_build:
+        print(f"yplug setup: tree ready at {tree}; build it with `yplug rebuild --tree {tree}`")
+        return
+    args.worktree = str(tree)
+    args.note = None
+    rebuild(args)
+
+
+def run_cargo(wt, cargo_args, **kw):
+    cmd = CFG.cargo_cmd(wt) + cargo_args
+    return subprocess.run(cmd, cwd=wt, env=CFG.cargo_env(wt), text=True, **kw)
+
+
+def rebuild(args):
+    wt = Path(args.worktree or WT)
+    if not (wt / ".git").exists():
+        die(f"{wt} is not a Yapfast checkout: run `yplug setup` first")
+    if not tree_is_patched(wt):
+        die(f"{wt} has no sandbox patch applied: run `yplug setup` (or scripts/pinned-tree.sh --tree {wt})")
+    shutil.copy(YDIR / "yplug.rs", wt / "crates/yapfast-iced/src/tests/yplug.rs")
+    sha = sh("git", "-C", str(wt), "rev-parse", "--short=9", "HEAD")
+    base = sh("git", "-C", str(wt), "log", "-1", "--format=%h %s", "HEAD")
+    print(f"yplug rebuild: {wt} at {base}", flush=True)
+    CFG.target_dir.mkdir(parents=True, exist_ok=True)
+    t = time.time()
+    log = STATE / "build" / "sandbox-build.json"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "w") as fh:
+        r = run_cargo(wt, ["test", "--profile", "fast", "-p", "yapfast-iced", "--features", "plugins", "--lib", "--no-run",
+                           "--message-format=json-render-diagnostics"], stdout=fh, stderr=subprocess.PIPE)
+    if r.returncode != 0:
+        print(r.stderr[-3000:])
+        die("the sandbox build failed (the cargo output is above; the full JSON is in " + str(log) + ")", 1)
+    binary = None
+    for line in open(log):
+        try:
+            j = json.loads(line)
+        except Exception:
+            continue
+        if j.get("reason") == "compiler-artifact" and j.get("executable") and j["target"]["name"] == "yapfast_iced" and j["profile"]["test"]:
+            binary = j["executable"]
+    if not binary:
+        die("no test binary in the build output", 1)
+    helper = args.helper
+    if not helper:
+        print("building the plugin helper (yapfast-plugin-host) ...", flush=True)
+        r = run_cargo(wt, ["build", "--profile", "fast", "-p", "yapfast-plugin-host", "--bin", "yapfast-plugins"],
+                      capture_output=True)
+        if r.returncode != 0:
+            print((r.stderr or "")[-3000:])
+            die("helper build failed", 1)
+        helper = str(CFG.target_dir / "fast" / "yapfast-plugins")
+    if not Path(helper).is_file():
+        die(f"no helper binary at {helper}", 1)
+    dest = BIN / sha
+    dest.mkdir(parents=True, exist_ok=True)
+    # Write beside and rename: a check running the old binary keeps it (no "Text file busy").
+    for src, name in ((binary, "yapfast-iced-tests"), (helper, "yapfast-plugins")):
+        if Path(src).resolve() == (dest / name).resolve():
+            continue
+        shutil.copy(src, dest / f".{name}.new")
+        os.replace(dest / f".{name}.new", dest / name)
+    meta = {"sha": sha, "base": base, "binary": str(dest / "yapfast-iced-tests"), "helper": str(dest / "yapfast-plugins"),
+            "built": time.strftime("%Y-%m-%d %H:%M"), "build_s": round(time.time() - t), "helper_from": helper,
+            "worktree": str(wt), "pin": CFG.pin.get("TEST_BUILD", ""), "note": args.note or ""}
+    (dest / "meta.json").write_text(json.dumps(meta, indent=1))
+    cur = BIN / "current"
+    if cur.is_symlink() or cur.exists():
+        cur.unlink()
+    cur.symlink_to(dest.name)
+    # Keep the two newest builds.
+    olds = sorted([d for d in BIN.iterdir() if d.is_dir() and not d.is_symlink() and d.name != sha], key=lambda d: d.stat().st_mtime)
+    for d in olds[:-1]:
+        shutil.rmtree(d, ignore_errors=True)
+    print(f"yplug rebuild: ok in {meta['build_s']} s -> {dest}")
+
+
+def _load_module(name):
+    """sandbox/<name>.py (watch, pics): imported on demand so a plain check stays light."""
+    if str(YDIR) not in sys.path:
+        sys.path.insert(0, str(YDIR))
+    mod = __import__(name)
+    if hasattr(mod, "bind"):
+        mod.bind(sys.modules[__name__])
+    return mod
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="yplug", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd")
+    c = sub.add_parser("check")
+    c.add_argument("port")
+    c.add_argument("scenario", nargs="?")
+    c.add_argument("--shots")
+    c.add_argument("--themes", default="dark")
+    c.add_argument("--theme")
+    c.add_argument("--no-build", action="store_true")
+    c.add_argument("--consent", default="deny", choices=["allow", "deny"])
+    c.add_argument("--json", action="store_true")
+    c.add_argument("--timeout", type=int, default=120)
+    c.add_argument("--keep", action="store_true")
+    c.add_argument("--out")
+    c.add_argument("--no-compare", action="store_true", help="with --shots: skip the side-by-side and the size / clipping flags")
+    c.add_argument("--load", default="installed", choices=["installed", "folder"],
+                   help="installed: as an installed plugin runs (default); folder: Settings' bare Load folder")
+    a = sub.add_parser("all")
+    a.add_argument("--jobs", type=int, default=4)
+    a.add_argument("--only")
+    a.add_argument("--out")
+    a.add_argument("--no-build", action="store_true")
+    a.add_argument("dir", nargs="?", help="a folder of plugin folders (default PLUGIN_DIR from devkit.conf, else .)")
+    a.add_argument("--timeout", type=int, default=150)
+    bd = sub.add_parser("build", help="build the plugin's module into the folder")
+    bd.add_argument("port")
+    s = sub.add_parser("scenario")
+    s.add_argument("port")
+    su = sub.add_parser("setup", help="get the pinned Yapfast base, apply the sandbox patch, build the sandbox")
+    su.add_argument("--tree", help="patch and build this existing Yapfast checkout instead of cloning the pin")
+    su.add_argument("--ref", nargs=2, metavar=("URL", "REF"), help="another base than the pin, e.g. desu's newest feat/plugins")
+    su.add_argument("--3way", dest="three_way", action="store_true", help="try a 3-way apply when the patch does not apply (may leave conflict markers)")
+    su.add_argument("--no-build", action="store_true", help="only get and patch the tree")
+    su.add_argument("--helper", help="use this plugin helper binary instead of building yapfast-plugins")
+    r = sub.add_parser("rebuild", help="rebuild the sandbox binary from the (patched) checkout")
+    r.add_argument("--helper", help="use this plugin helper binary instead of building yapfast-plugins")
+    r.add_argument("--tree", dest="worktree", default=None, help="the Yapfast checkout (default YAPFAST_DIR)")
+    r.add_argument("--note")
+    sub.add_parser("status")
+    w = sub.add_parser("watch", help="one open window; every save rebuilds the wasm and replays the shots")
+    w.add_argument("port")
+    w.add_argument("scenario", nargs="?", help="steps with `shot:` points (default: the port's yplug.yml, else the manifest's smoke steps)")
+    w.add_argument("--themes", default="dark")
+    w.add_argument("--out", help="where the pictures go (default $TMPDIR/yplug-watch-NAME)")
+    w.add_argument("--release", action="store_true", help="the shipped profile (fat LTO, slow) instead of the fast one")
+    w.add_argument("--rounds", type=int, default=0, help="stop after N saves (0 = until Ctrl-C)")
+    st = sub.add_parser("settings", help="the settings page the manifest alone makes, dark + light")
+    st.add_argument("port")
+    st.add_argument("--themes", default="dark,light")
+    st.add_argument("--out")
+    st.add_argument("--timeout", type=int, default=90)
+    args = ap.parse_args()
+    if args.cmd == "check":
+        summary, text = run_check(args.port, args.scenario, shots=args.shots, themes=args.themes.split(","), theme=args.theme,
+                                  build=not args.no_build, consent=args.consent, timeout=args.timeout, keep=args.keep,
+                                  report_dir=args.out, load=args.load, compare=not args.no_compare)
+        print(json.dumps(summary, indent=1) if args.json else text)
+        if not args.json and summary.get("report"):
+            print(f"report: {summary['report']}  (per-step screen text: *.stepNN.ui.txt beside it)")
+        sys.exit(0 if summary.get("result") == "PASS" else 1)
+    elif args.cmd == "all":
+        sys.exit(run_all(args))
+    elif args.cmd == "build":
+        port = Path(args.port).resolve()
+        if not devkit.is_plugin_dir(port):
+            die(f"{port}: no yapfast-plugin.json")
+        ok, secs, err, wasm = build_wasm(port)
+        if not ok:
+            print(f"build FAILED ({secs:.1f} s):\n{err}")
+            sys.exit(1)
+        dest = port / json.loads((port / "yapfast-plugin.json").read_text()).get("wasm", "plugin.wasm")
+        if Path(wasm).resolve() != dest.resolve():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(wasm, dest)
+        print(f"built {dest} ({dest.stat().st_size // 1024} KiB) in {secs:.1f} s")
+    elif args.cmd == "scenario":
+        m = json.loads((Path(args.port) / "yapfast-plugin.json").read_text())
+        import yaml
+        print(yaml.safe_dump(default_scenario(m), sort_keys=False, allow_unicode=True))
+    elif args.cmd == "setup":
+        args.worktree = args.tree
+        args.note = None
+        setup(args)
+    elif args.cmd == "rebuild":
+        rebuild(args)
+    elif args.cmd == "status":
+        cur, meta = current()
+        print(json.dumps(meta, indent=1))
+    elif args.cmd == "watch":
+        _load_module("watch").watch(args)
+    elif args.cmd == "settings":
+        sys.exit(_load_module("watch").settings(args))
+    else:
+        ap.print_help()
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

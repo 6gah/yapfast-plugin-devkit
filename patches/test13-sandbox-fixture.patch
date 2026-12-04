@@ -1,0 +1,3194 @@
+diff --git a/crates/yapfast-core/src/application.rs b/crates/yapfast-core/src/application.rs
+index e91f17394..067e470e1 100644
+--- a/crates/yapfast-core/src/application.rs
++++ b/crates/yapfast-core/src/application.rs
+@@ -49,6 +49,7 @@ mod places;
+ pub mod plugins;
+ mod polls;
+ mod preview;
++pub mod preview_rich;
+ mod profile_editor;
+ mod profiles;
+ mod reactions;
+@@ -1879,7 +1880,8 @@ impl AppState {
+                     && !room.locked
+                     && !room.join_locked
+                     && if room.network == Network::Discord {
+-                        self.discord_online && !self.busy
++                        // LOCAL TEST FIXTURE: the rich preview's calls are Discord's.
++                        (self.discord_online || self.preview) && !self.busy
+                     } else {
+                         self.preview
+                             || (self.trusted && self.online && room.encrypted && !self.busy)
+diff --git a/crates/yapfast-core/src/application/calls.rs b/crates/yapfast-core/src/application/calls.rs
+index a2bceb02c..3faab8c86 100644
+--- a/crates/yapfast-core/src/application/calls.rs
++++ b/crates/yapfast-core/src/application/calls.rs
+@@ -332,7 +332,7 @@ impl Application {
+                 {
+                     self.state.voice = voice::State {
+                         phase: Phase::Connected,
+-                        room: Some(id),
++                        room: Some(id.clone()),
+                         name: room.name.clone(),
+                         participants: vec![voice::Participant {
+                             id: "preview-you".into(),
+@@ -350,7 +350,15 @@ impl Application {
+                             avatar: None,
+                             streaming: false,
+                             video: None,
+-                        }],
++                        }]
++                        .into_iter()
++                        .chain(
++                            super::preview_rich::enabled()
++                                .then(|| self.rich_call_people(&id))
++                                .into_iter()
++                                .flatten(),
++                        )
++                        .collect(),
+                         can_film: true,
+                         ..self.preview_voice()
+                     };
+diff --git a/crates/yapfast-core/src/application/discord_account.rs b/crates/yapfast-core/src/application/discord_account.rs
+index f12cbe3e1..e5bfc33a8 100644
+--- a/crates/yapfast-core/src/application/discord_account.rs
++++ b/crates/yapfast-core/src/application/discord_account.rs
+@@ -160,6 +160,9 @@ impl Application {
+             note: None,
+             ..Default::default()
+         }));
++        if self.state.preview && super::preview_rich::enabled() {
++            self.fill_rich_panel(&room);
++        }
+         if fetch {
+             vec![Effect::Backend(Command::Discord(DiscordCommand::Profile {
+                 room,
+diff --git a/crates/yapfast-core/src/application/forum.rs b/crates/yapfast-core/src/application/forum.rs
+index c1d219278..965373786 100644
+--- a/crates/yapfast-core/src/application/forum.rs
++++ b/crates/yapfast-core/src/application/forum.rs
+@@ -426,6 +426,14 @@ impl Application {
+ 
+     /// What the forum, by room id, says of its posts.
+     pub fn forum_info(&self, room: &str) -> Option<ForumInfo> {
++        if self.state.preview
++            && let Some(tags) = super::preview_rich::forum_tags(room)
++        {
++            return Some(ForumInfo {
++                tags,
++                ..Default::default()
++            });
++        }
+         #[cfg(feature = "discord")]
+         if let Some((server, Some(channel), _)) = self.discord_place(room)
+             && let Some(channel) = server.server.channel(channel)
+diff --git a/crates/yapfast-core/src/application/preview.rs b/crates/yapfast-core/src/application/preview.rs
+index bf9d715bd..30a841cc9 100644
+--- a/crates/yapfast-core/src/application/preview.rs
++++ b/crates/yapfast-core/src/application/preview.rs
+@@ -7,6 +7,9 @@ impl Application {
+         if self.state.busy || self.state.account.is_some() || self.state.preview {
+             return vec![];
+         }
++        if super::preview_rich::enabled() {
++            return self.start_rich_preview();
++        }
+         self.state.preview = true;
+         self.state.servers = [
+             ChatServer {
+@@ -234,6 +237,9 @@ pub(super) fn preview_room(id: &str, name: &str, direct: bool, members: u64) ->
+ 
+ /// Sample members whose names match the preview's messages.
+ pub(super) fn preview_members(room: &str) -> Vec<ChatMember> {
++    if let Some(members) = super::preview_rich::members(room) {
++        return members;
++    }
+     use Role::{Admin, Member, Moderator};
+     let people: &[(&str, Role)] = match room {
+         "announcements" | "looking-for-group" => {
+diff --git a/crates/yapfast-core/src/application/preview_rich.rs b/crates/yapfast-core/src/application/preview_rich.rs
+new file mode 100644
+index 000000000..fbdcd70b0
+--- /dev/null
++++ b/crates/yapfast-core/src/application/preview_rich.rs
+@@ -0,0 +1,2345 @@
++//! LOCAL TEST FIXTURE, never in a PR: a busy, Discord-like account for
++//! `--preview`, so screenshots and theme tests look like real use. Five
++//! servers, DMs and a group DM, friends in every state, full profiles,
++//! voice channels with people in them, and conversations with every kind of
++//! message the timeline draws. Everyone is made up.
++//!
++//! It's on when the binary calls [`enable`] (yapfast-iced's `run` does,
++//! unless `YAPFAST_PREVIEW=plain`); tests never call it, so they keep the
++//! stock sample. Pictures are files under the fixture's assets folder
++//! (`YAPFAST_FIXTURE_ASSETS`, else the path baked in at build time),
++//! addressed as `preview-fixture://<path>`, and decoded here, as there is no
++//! backend in the preview to fetch them.
++
++use std::{
++    collections::HashMap,
++    num::NonZeroU64,
++    path::PathBuf,
++    sync::{
++        Arc, OnceLock,
++        atomic::{AtomicBool, Ordering},
++    },
++};
++
++use super::{preview::preview_room, *};
++use crate::chat::Presence;
++use crate::{
++    chat::{
++        Activity, ActivityKind, Attachment, ButtonStyle, Card, CardButton, CardOption, CardRow,
++        ChannelMark, CustomEmoji, Embed, EmbedField, ForumTag, ListedThread, MarkKind, Nameplate,
++        NameStyle, Notice, NoticeKind, Placement, Poll, PollAnswer, PostStarter, Profile,
++        ProfileBadge, ProfileConnection, ProfileFriend, ProfileRole, ProfileServer, RecentMessage,
++        Reply, ServerEvent, ServerFolder, ServerTag, ShownEmoji, ThreadLink, ThreadPerson, Topic,
++        UsedCommand, VoiceMessage, VoicePerson,
++    },
++    mention::{Mentioned, Target},
++};
++
++static ENABLED: AtomicBool = AtomicBool::new(false);
++
++/// Turns the rich fixture on for this run's preview.
++pub fn enable() {
++    ENABLED.store(true, Ordering::Relaxed);
++}
++
++pub fn enabled() -> bool {
++    ENABLED.load(Ordering::Relaxed)
++}
++
++const SCHEME: &str = "preview-fixture://";
++
++fn assets() -> PathBuf {
++    std::env::var_os("YAPFAST_FIXTURE_ASSETS")
++        .map(PathBuf::from)
++        .unwrap_or_else(|| {
++            PathBuf::from(
++                option_env!("YAPFAST_FIXTURE_ASSETS")
++                    .unwrap_or(""),
++            )
++        })
++}
++
++/// A fixture picture's address.
++fn pic(path: &str) -> String {
++    format!("{SCHEME}{path}")
++}
++
++/// The file behind an address, and the size to decode it at.
++fn file_of(url: &str) -> Option<(PathBuf, (u32, u32), bool)> {
++    let path = url.strip_prefix(SCHEME)?;
++    let path = path.strip_suffix(chat::EFFECT_PICTURE).unwrap_or(path);
++    let (file, size) = if let Some(rest) = path.strip_prefix("banners/servers/") {
++        (format!("servers/{rest}"), (960, 540))
++    } else if path.starts_with("banners/") {
++        (path.to_owned(), (600, 240))
++    } else if url.ends_with(chat::EFFECT_PICTURE) {
++        (format!("{path}.png"), (340, 680))
++    } else if path.starts_with("collectibles-shop/") {
++        (format!("{path}.png"), (448, 160))
++    } else if path.starts_with("badge-icons/") {
++        (path.to_owned(), (40, 40))
++    } else if path.starts_with("emojis/") {
++        (path.to_owned(), (64, 64))
++    } else {
++        (path.to_owned(), (128, 128))
++    };
++    let lottie = file.ends_with(".json");
++    Some((assets().join(file), size, lottie))
++}
++
++fn decode_url(url: &str) -> Option<Picture> {
++    let (file, (width, height), lottie) = file_of(url)?;
++    let data = std::fs::read(&file).ok()?;
++    if lottie {
++        #[cfg(feature = "discord")]
++        return chat::decode_lottie(&data, width, height);
++        #[cfg(not(feature = "discord"))]
++        return None;
++    }
++    chat::decode_picture(&data, width, height)
++}
++
++fn decode_attachment(path: &str) -> Option<(Arc<Picture>, (u32, u32))> {
++    let file = assets().join(path);
++    let data = std::fs::read(&file).ok()?;
++    let dims = image::ImageReader::open(&file)
++        .ok()
++        .and_then(|reader| reader.with_guessed_format().ok())
++        .and_then(|reader| reader.into_dimensions().ok());
++    let picture = if path.ends_with(".json") {
++        #[cfg(feature = "discord")]
++        {
++            chat::decode_lottie(&data, 160, 160)?
++        }
++        #[cfg(not(feature = "discord"))]
++        {
++            return None;
++        }
++    } else {
++        chat::decode_picture(&data, chat::PREVIEW_WIDTH, chat::PREVIEW_HEIGHT)?
++    };
++    let dims = dims.unwrap_or((picture.width, picture.height));
++    Some((Arc::new(picture), dims))
++}
++
++// ---------------------------------------------------------------------------
++// People
++
++const ME: &str = "1400000000000000001";
++const BOB: &str = "1400000000000000002";
++
++#[derive(Clone, Copy)]
++struct Person {
++    key: &'static str,
++    id: &'static str,
++    name: &'static str,
++    user: &'static str,
++    /// An asset path, or none for Discord's default avatar.
++    avatar: Option<&'static str>,
++    presence: Presence,
++    /// A custom status.
++    status: Option<&'static str>,
++    bot: bool,
++}
++
++const fn p(
++    key: &'static str,
++    id: &'static str,
++    name: &'static str,
++    user: &'static str,
++    avatar: Option<&'static str>,
++    presence: Presence,
++    status: Option<&'static str>,
++) -> Person {
++    Person {
++        key,
++        id,
++        name,
++        user,
++        avatar,
++        presence,
++        status,
++        bot: false,
++    }
++}
++
++use Presence::{DoNotDisturb as Dnd, Idle, Mobile, Offline, Online};
++
++static PEOPLE: &[Person] = &[
++    p("me", ME, "Wren", "wren.exe", Some("avatars/wren.png"), Online, Some("finals szn 📚")),
++    // Bob is the old fixture's, kept as he was; see bob-wakes-up.
++    p("bob", BOB, "Bob", "bob", Some("avatars/bob.png"), Online, None),
++    p("juno", "1400000000000000010", "Juno", "junipurr", Some("avatars/juno.jpg"), Online, Some("drawing hands is a crime")),
++    p("marcus", "1400000000000000011", "Marcus", "mvrcus", Some("avatars/marcus.jpg"), Idle, None),
++    p("priya", "1400000000000000012", "Priya", "priya.k", Some("avatars/priya.jpg"), Online, Some("🌿 repotting day")),
++    p("theo", "1400000000000000013", "Theo", "theo_kt", None, Dnd, Some("do not perturb (fixing a printer)")),
++    p("sofia", "1400000000000000014", "sofia", "sofi.wav", Some("avatars/sofia.jpg"), Online, None),
++    p("kai", "1400000000000000015", "kai", "kaiwaves", Some("avatars/kai.jpg"), Online, None),
++    p("mei", "1400000000000000016", "Mei", "meimei", Some("avatars/mei.jpg"), Idle, Some("☕ on shift till 4")),
++    p("rory", "1400000000000000017", "rory", "rorschach_", Some("avatars/rory.jpg"), Dnd, None),
++    p("dani", "1400000000000000018", "Dani", "dani.drives", Some("avatars/dani.jpg"), Mobile, Some("road trip day 3 🚗")),
++    p("oskar", "1400000000000000019", "Oskar", "oskr", Some("avatars/oskar.jpg"), Offline, None),
++    p("lena", "1400000000000000020", "Lena", "lenaaa", Some("avatars/lena.jpg"), Online, None),
++    p("yasmin", "1400000000000000021", "ياسمين", "yasmin.r", Some("avatars/yasmin.png"), Online, Some("قهوة أولاً ☕")),
++    p("minato", "1400000000000000022", "湊 みなと", "minato_jp", Some("avatars/minato.png"), Idle, None),
++    p("lux", "1400000000000000023", "✨ lux ✨", "luxxie", Some("avatars/lux.gif"), Online, Some("✨ manifesting a 4.0")),
++    p("shadow", "1400000000000000024", "xX_ShadowReaper_Xx", "shadowreaper2009", Some("avatars/shadow.gif"), Online, None),
++    p("barty", "1400000000000000025", "Dr. Bartholomew Featherstonehaugh-Smythe III", "barty.fs", Some("avatars/barty.png"), Offline, None),
++    p("ari", "1400000000000000026", "ari", "ari", Some("avatars/ari.png"), Offline, None),
++    p("tomasz", "1400000000000000027", "Tomasz", "tomasz.dev", Some("avatars/tomasz.png"), Online, Some("reviewing PRs, send coffee")),
++    p("nadia", "1400000000000000028", "Nadia ✏️", "nadiaa_draws", Some("avatars/nadia.png"), Online, Some("commissions OPEN")),
++    p("femi", "1400000000000000029", "Femi", "femi.o", Some("avatars/femi.png"), Online, None),
++    p("clara", "1400000000000000030", "Clara", "clarabelle", Some("avatars/clara.png"), Idle, None),
++    p("gregory", "1400000000000000031", "G", "gregory", Some("avatars/gregory.png"), Online, None),
++    p("spam", "1400000000000000032", "Free Nitro 🎁", "nitro_drops2731", None, Online, None),
++    p("rin", "1400000000000000033", "rin", "rinnn.", Some("avatars/spin.gif"), Online, None),
++    p("pixel", "1400000000000000034", "pixelpusher", "pixelpusher", Some("avatars/rainbow.gif"), Online, None),
++    Person { bot: true, ..p("moth", "1400000000000000040", "Moth", "moth", Some("avatars/moth.jpg"), Online, None) },
++    Person { bot: true, ..p("lanternci", "1400000000000000041", "Lantern CI", "lantern-ci", Some("avatars/lantern.png"), Online, None) },
++    Person { bot: true, ..p("pebble", "1400000000000000042", "Pebble", "pebble", Some("avatars/pebble.png"), Online, None) },
++];
++
++/// The filler crowd of the gaming server: names as people pick them.
++static CROWD: &[&str] = &[
++    "Nova", "jaxon_", "Lil Pumpkin", "ghostie", "Tyler", "frostbyte", "mira", "SgtPickles",
++    "Ash", "noodle", "Kenji", "bean", "Valk", "eepy", "Marisol", "zer0", "Hollow", "toast",
++    "Quinn", "bubbles", "vex", "Jordan", "moss", "Rook", "Sasha", "kirby main", "Leo", "pip",
++    "Draven", "lumen", "Ozzy", "cass", "Wolfie", "nyx", "BigChungus", "ivy", "Dmitri",
++    "sunny", "Rex", "mochi", "Kaz", "willow", "Brick", "ember", "Finn", "zuzu", "Atlas",
++    "smol bean", "Jett", "olive",
++];
++
++fn person(key: &str) -> &'static Person {
++    PEOPLE
++        .iter()
++        .find(|person| person.key == key)
++        .unwrap_or(&PEOPLE[0])
++}
++
++/// Who says a line: someone of the cast, one of the crowd by name, or
++/// `crowd` for any of them.
++fn who(key: &str, index: usize) -> Person {
++    if let Some(found) = PEOPLE.iter().find(|person| person.key == key) {
++        return *found;
++    }
++    if let Some(at) = CROWD.iter().position(|name| name.starts_with(key)) {
++        return crowd_person(at);
++    }
++    crowd_person(index * 7 + 3)
++}
++
++fn crowd_person(index: usize) -> Person {
++    let name = CROWD[index % CROWD.len()];
++    let presence = match index % 7 {
++        0 | 3 => Online,
++        1 => Idle,
++        2 => Offline,
++        4 => Dnd,
++        5 => Offline,
++        _ => Mobile,
++    };
++    let avatar: Option<&'static str> = match index % 4 {
++        0 => None,
++        _ => Some(FILLER[index % FILLER.len()]),
++    };
++    Person {
++        key: "crowd",
++        id: CROWD_IDS[index % CROWD_IDS.len()],
++        name,
++        user: name,
++        avatar,
++        presence,
++        status: None,
++        bot: false,
++    }
++}
++
++static FILLER: &[&str] = &[
++    "avatars/filler-01.png", "avatars/filler-02.png", "avatars/filler-03.png", "avatars/filler-04.png",
++    "avatars/filler-05.png", "avatars/filler-06.png", "avatars/filler-07.png", "avatars/filler-08.png",
++    "avatars/filler-09.png", "avatars/filler-10.png", "avatars/filler-11.png", "avatars/filler-12.png",
++    "avatars/filler-13.png", "avatars/filler-14.png", "avatars/filler-15.png", "avatars/filler-16.png",
++    "avatars/filler-17.png", "avatars/filler-18.png", "avatars/filler-19.png", "avatars/filler-20.png",
++    "avatars/filler-21.png", "avatars/filler-22.png", "avatars/filler-23.png", "avatars/filler-24.png",
++    "avatars/mushroom.png", "avatars/planet.png", "avatars/catface.png", "avatars/sunset.png",
++    "avatars/cassette.png", "avatars/controller.png", "avatars/skull.png", "avatars/duck.png",
++    "avatars/cactus.png", "avatars/ghost.png", "avatars/star.png", "avatars/grass.jpg",
++];
++
++static CROWD_IDS: &[&str] = &[
++    "1400000000000000100", "1400000000000000101", "1400000000000000102", "1400000000000000103",
++    "1400000000000000104", "1400000000000000105", "1400000000000000106", "1400000000000000107",
++    "1400000000000000108", "1400000000000000109", "1400000000000000110", "1400000000000000111",
++    "1400000000000000112", "1400000000000000113", "1400000000000000114", "1400000000000000115",
++    "1400000000000000116", "1400000000000000117", "1400000000000000118", "1400000000000000119",
++    "1400000000000000120", "1400000000000000121", "1400000000000000122", "1400000000000000123",
++    "1400000000000000124", "1400000000000000125", "1400000000000000126", "1400000000000000127",
++    "1400000000000000128", "1400000000000000129", "1400000000000000130", "1400000000000000131",
++    "1400000000000000132", "1400000000000000133", "1400000000000000134", "1400000000000000135",
++    "1400000000000000136", "1400000000000000137", "1400000000000000138", "1400000000000000139",
++    "1400000000000000140", "1400000000000000141", "1400000000000000142", "1400000000000000143",
++    "1400000000000000144", "1400000000000000145", "1400000000000000146", "1400000000000000147",
++    "1400000000000000148", "1400000000000000149",
++];
++
++fn avatar_of(person: &Person) -> Option<String> {
++    Some(match person.avatar {
++        Some(path) => pic(path),
++        // Discord's default avatars, by id.
++        None => pic(&format!(
++            "default/{}.png",
++            person.id.bytes().map(u64::from).sum::<u64>() % 6
++        )),
++    })
++}
++
++fn activities(key: &str, now_ms: u64) -> Arc<[Activity]> {
++    let act = |kind, name: &str| Activity {
++        kind,
++        name: name.into(),
++        details: None,
++        state: None,
++        party: None,
++        party_id: None,
++        application_id: None,
++        start: None,
++        end: None,
++        large_image: None,
++        large_text: None,
++        small_image: None,
++        small_text: None,
++        url: None,
++        link: None,
++        emoji: None,
++        display: None,
++        console: None,
++        created: None,
++        buttons: None,
++        sync_id: None,
++        sync: false,
++    };
++    let list: Vec<Activity> = match key {
++        "bob" => vec![Activity {
++            details: Some("Building a main bus".into()),
++            state: Some("Freeplay".into()),
++            start: Some(now_ms - 42 * 3_600_000),
++            large_image: Some(pic("activities/gears.png").into()),
++            large_text: Some("Factorio".into()),
++            application_id: Some("1500000000000000500".into()),
++            ..act(ActivityKind::Playing, "Factorio")
++        }],
++        "sofia" => vec![Activity {
++            details: Some("Late Night Bus".into()),
++            state: Some("the late bloomers".into()),
++            large_image: Some(pic("activities/album-1.png").into()),
++            large_text: Some("Porch Light Sessions".into()),
++            start: Some(now_ms - 95_000),
++            end: Some(now_ms + 140_000),
++            ..act(ActivityKind::Listening, "Spotify")
++        }],
++        "kai" => vec![Activity {
++            details: Some("Competitive · Ascent".into()),
++            state: Some("In a Party".into()),
++            party: Some((3, 5)),
++            party_id: Some("party-kai".into()),
++            application_id: Some("1500000000000000501".into()),
++            start: Some(now_ms - 38 * 60_000),
++            large_image: Some(pic("activities/game-shooter.png").into()),
++            large_text: Some("Ascent".into()),
++            ..act(ActivityKind::Playing, "Crosshair Tactics")
++        }],
++        "shadow" => vec![Activity {
++            details: Some("ranked grind until diamond (day 9)".into()),
++            url: Some("https://twitch.tv/shadowreaper2009".into()),
++            large_image: Some(pic("activities/stream.png").into()),
++            ..act(ActivityKind::Streaming, "Twitch")
++        }],
++        "tomasz" => vec![Activity {
++            details: Some("Editing render.rs".into()),
++            state: Some("Workspace: lantern".into()),
++            start: Some(now_ms - 2 * 3_600_000),
++            large_image: Some(pic("activities/code-editor.png").into()),
++            ..act(ActivityKind::Playing, "Helix")
++        }],
++        "lena" => vec![Activity {
++            details: Some("Year 2 · Spring".into()),
++            state: Some("Watering crops".into()),
++            start: Some(now_ms - 15 * 60_000),
++            large_image: Some(pic("activities/game-farm.png").into()),
++            ..act(ActivityKind::Playing, "Hollow Acres")
++        }],
++        "dani" => vec![Activity {
++            details: Some("Driving Dreams".into()),
++            state: Some("Roadtrip Radio".into()),
++            large_image: Some(pic("activities/album-2.png").into()),
++            start: Some(now_ms - 60_000),
++            end: Some(now_ms + 180_000),
++            ..act(ActivityKind::Listening, "Spotify")
++        }],
++        "rin" => vec![Activity {
++            large_image: Some(pic("activities/game-racer.png").into()),
++            start: Some(now_ms - 7 * 60_000),
++            ..act(ActivityKind::Playing, "Turbo Drift 2")
++        }],
++        "marcus" => vec![Activity {
++            details: Some("Season 3, Episode 4".into()),
++            ..act(ActivityKind::Watching, "Crunchy Bites")
++        }],
++        _ => vec![],
++    };
++    list.into()
++}
++
++/// What a member list shows under their name: the custom status, else what
++/// they're doing.
++fn activity_line(person: &Person, acts: &[Activity]) -> Option<String> {
++    person
++        .status
++        .map(str::to_owned)
++        .or_else(|| acts.iter().find_map(Activity::line))
++}
++
++// ---------------------------------------------------------------------------
++// Servers and channels
++
++struct Guild {
++    id: &'static str,
++    name: &'static str,
++    icon: Option<&'static str>,
++    banner: Option<&'static str>,
++    boosts: Option<u32>,
++    roles: &'static [RoleSpec],
++}
++
++#[derive(Clone, Copy)]
++struct RoleSpec {
++    id: &'static str,
++    name: &'static str,
++    color: Option<u32>,
++    icon: Option<&'static str>,
++    /// Listed apart in the member list.
++    hoist: bool,
++    /// Who has it, by key.
++    holders: &'static [&'static str],
++}
++
++const fn role(
++    id: &'static str,
++    name: &'static str,
++    color: Option<u32>,
++    icon: Option<&'static str>,
++    hoist: bool,
++    holders: &'static [&'static str],
++) -> RoleSpec {
++    RoleSpec {
++        id,
++        name,
++        color,
++        icon,
++        hoist,
++        holders,
++    }
++}
++
++const HANGOUT: &str = "1500000000000000100";
++const RAIDERS: &str = "1500000000000000200";
++const SKETCH: &str = "1500000000000000300";
++const LANTERN: &str = "1500000000000000400";
++const STUDY: &str = "1500000000000000500";
++const DMS: &str = "@me";
++
++static GUILDS: &[Guild] = &[
++    Guild {
++        id: HANGOUT,
++        name: "the hangout 🌙",
++        icon: Some("servers/hangout.png"),
++        banner: Some("banners/servers/hangout-banner.jpg"),
++        boosts: Some(7),
++        roles: &[
++            role("2100", "owner", Some(0xf47fff), Some("roles/crown.png"), true, &["juno"]),
++            role("2101", "mods", Some(0x5865f2), Some("roles/shield.png"), true, &["marcus", "priya", "me"]),
++            role("2102", "bass enjoyers", Some(0x2ecc71), None, false, &["bob", "sofia", "marcus"]),
++            role("2103", "night owls", Some(0xe67e22), None, false, &["rory", "kai", "lux", "minato"]),
++            role("2104", "Server Booster", Some(0xff73fa), Some("roles/heart.png"), false, &["lux", "dani", "me"]),
++            role("2105", "bots", Some(0x99aab5), None, true, &["moth"]),
++        ],
++    },
++    Guild {
++        id: RAIDERS,
++        name: "Nightfall Raiders",
++        icon: Some("servers/raiders.png"),
++        banner: Some("banners/servers/raiders-banner.png"),
++        boosts: Some(14),
++        roles: &[
++            role("2200", "Guild Master", Some(0xe74c3c), Some("roles/crown.png"), true, &["shadow"]),
++            role("2201", "Officers", Some(0xf1c40f), Some("roles/bolt.png"), true, &["kai", "rin", "gregory"]),
++            role("2202", "Raiders", Some(0x3498db), None, false, &["me", "marcus", "rory", "lux", "minato", "dani"]),
++            role("2203", "Twitch Sub", Some(0x9b59b6), None, false, &["lux", "rin"]),
++            role("2204", "bots", Some(0x99aab5), None, true, &["pebble"]),
++        ],
++    },
++    Guild {
++        id: SKETCH,
++        name: "Sketchbook Club",
++        icon: Some("servers/sketchbook.png"),
++        banner: Some("banners/servers/sketchbook-banner.png"),
++        boosts: Some(3),
++        roles: &[
++            role("2300", "curators", Some(0xff9f43), Some("roles/brush.png"), true, &["nadia"]),
++            role("2301", "featured artist", Some(0x1abc9c), Some("roles/star.png"), false, &["juno", "pixel"]),
++            role("2302", "digital", Some(0x74b9ff), None, false, &["juno", "minato", "pixel", "me"]),
++            role("2303", "traditional", Some(0xfab1a0), None, false, &["nadia", "yasmin", "priya"]),
++        ],
++    },
++    Guild {
++        id: LANTERN,
++        name: "Lantern (open source)",
++        icon: Some("servers/lantern.png"),
++        banner: Some("banners/servers/lantern-banner.png"),
++        boosts: Some(2),
++        roles: &[
++            role("2400", "maintainers", Some(0xfdcb6e), Some("roles/wrench.png"), true, &["tomasz", "oskar"]),
++            role("2401", "contributors", Some(0x00b894), Some("roles/leaf.png"), true, &["me", "theo", "barty", "yasmin"]),
++            role("2402", "bots", Some(0x99aab5), None, true, &["lanternci", "moth"]),
++        ],
++    },
++    Guild {
++        id: STUDY,
++        name: "chem 201 study grp",
++        icon: None,
++        banner: None,
++        boosts: None,
++        roles: &[],
++    },
++];
++
++fn guild(id: &str) -> &'static Guild {
++    GUILDS.iter().find(|guild| guild.id == id).unwrap_or(&GUILDS[0])
++}
++
++/// Who's in each server, by key, and how many of the crowd.
++fn roster(guild: &str) -> (Vec<&'static str>, usize) {
++    match guild {
++        HANGOUT => (
++            vec![
++                "me", "bob", "juno", "marcus", "priya", "theo", "sofia", "kai", "mei", "rory",
++                "dani", "oskar", "lena", "lux", "minato", "barty", "ari", "gregory", "moth", "yasmin",
++            ],
++            20,
++        ),
++        RAIDERS => (
++            vec![
++                "me", "shadow", "kai", "rin", "gregory", "marcus", "rory", "lux", "minato", "dani",
++                "bob", "ari", "pebble",
++            ],
++            50,
++        ),
++        SKETCH => (
++            vec![
++                "me", "nadia", "juno", "pixel", "minato", "yasmin", "priya", "mei", "lena", "ari",
++            ],
++            14,
++        ),
++        LANTERN => (
++            vec![
++                "me", "tomasz", "oskar", "theo", "barty", "yasmin", "lanternci", "moth", "kai",
++                "gregory",
++            ],
++            18,
++        ),
++        STUDY => (vec!["me", "femi", "clara"], 0),
++        _ => (vec![], 0),
++    }
++}
++
++#[derive(Clone, Copy, PartialEq)]
++enum Kind {
++    Text,
++    Voice,
++    Stage,
++    Announce,
++    Rules,
++    Forum,
++    Media,
++    Thread(&'static str),
++}
++
++struct Chan {
++    guild: &'static str,
++    id: &'static str,
++    name: &'static str,
++    category: &'static str,
++    kind: Kind,
++    nsfw: bool,
++    muted: bool,
++    private: bool,
++    /// The last N messages are new.
++    unread: u64,
++    mentions: u64,
++    topic: Option<&'static str>,
++}
++
++const fn ch(
++    guild: &'static str,
++    id: &'static str,
++    name: &'static str,
++    category: &'static str,
++    kind: Kind,
++) -> Chan {
++    Chan {
++        guild,
++        id,
++        name,
++        category,
++        kind,
++        nsfw: false,
++        muted: false,
++        private: false,
++        unread: 0,
++        mentions: 0,
++        topic: None,
++    }
++}
++
++static CHANNELS: &[Chan] = &[
++    // the hangout
++    Chan { topic: Some("read this first pls. be nice, no spoilers outside #spoilers, ping a mod if something's weird"), ..ch(HANGOUT, "3100", "welcome", "info", Kind::Rules) },
++    Chan { unread: 1, ..ch(HANGOUT, "3101", "announcements", "info", Kind::Announce) },
++    Chan { unread: 9, mentions: 2, topic: Some("the main room. talk about whatever. **movie night is fridays** 🎬 · current obsession: the lake trip · rules in #welcome · if you're reading this you owe juno a coffee · bob if you're reading this, bring the speaker this time"), ..ch(HANGOUT, "3102", "general", "chat", Kind::Text) },
++    ch(HANGOUT, "3110", "Lake trip 🏕️", "chat", Kind::Thread("3102")),
++    Chan { unread: 4, ..ch(HANGOUT, "3103", "memes", "chat", Kind::Text) },
++    ch(HANGOUT, "3104", "food-pics", "chat", Kind::Text),
++    Chan { muted: true, unread: 12, ..ch(HANGOUT, "3105", "music", "chat", Kind::Text) },
++    Chan { muted: true, ..ch(HANGOUT, "3106", "bot-spam", "chat", Kind::Text) },
++    Chan { nsfw: true, ..ch(HANGOUT, "3107", "spoilers", "chat", Kind::Text) },
++    Chan { private: true, ..ch(HANGOUT, "3108", "mod-chat", "chat", Kind::Text) },
++    ch(HANGOUT, "3120", "Lounge", "voice", Kind::Voice),
++    ch(HANGOUT, "3121", "Gaming", "voice", Kind::Voice),
++    ch(HANGOUT, "3122", "AFK", "voice", Kind::Voice),
++    // Nightfall Raiders
++    ch(RAIDERS, "3200", "rules", "📜 info", Kind::Rules),
++    Chan { mentions: 1, unread: 1, ..ch(RAIDERS, "3201", "announcements", "📜 info", Kind::Announce) },
++    ch(RAIDERS, "3202", "patch-notes", "📜 info", Kind::Announce),
++    Chan { unread: 23, topic: Some("General chat for Nightfall Raiders. English only please. No LFG posts here, use #lfg. No slurs, no NSFW, no selling accounts, no self-promo outside #clips. Raid nights are Tue/Thu/Sat 8pm EST. Read #rules before posting or Pebble will yell at you. Need a mod? Ping @Officers, not individual people. Have fun and gg 🎮"), ..ch(RAIDERS, "3203", "general", "💬 community", Kind::Text) },
++    ch(RAIDERS, "3204", "clips", "💬 community", Kind::Media),
++    Chan { unread: 3, ..ch(RAIDERS, "3205", "lfg", "💬 community", Kind::Text) },
++    Chan { nsfw: true, ..ch(RAIDERS, "3206", "unhinged-memes", "💬 community", Kind::Text) },
++    ch(RAIDERS, "3207", "suggestions", "💬 community", Kind::Forum),
++    ch(RAIDERS, "3220", "Town Hall", "🔊 voice", Kind::Stage),
++    ch(RAIDERS, "3221", "Squad 1", "🔊 voice", Kind::Voice),
++    ch(RAIDERS, "3222", "Squad 2", "🔊 voice", Kind::Voice),
++    Chan { private: true, ..ch(RAIDERS, "3223", "Officers Only", "🔊 voice", Kind::Voice) },
++    // Sketchbook Club
++    ch(SKETCH, "3300", "rules-and-info", "start here", Kind::Rules),
++    Chan { unread: 6, ..ch(SKETCH, "3301", "showcase", "art", Kind::Text) },
++    Chan { unread: 2, ..ch(SKETCH, "3302", "wip", "art", Kind::Text) },
++    ch(SKETCH, "3310", "hands study 🖐️", "art", Kind::Thread("3302")),
++    ch(SKETCH, "3303", "critique", "art", Kind::Forum),
++    ch(SKETCH, "3304", "resources", "art", Kind::Text),
++    ch(SKETCH, "3320", "draw-along", "voice", Kind::Voice),
++    // Lantern
++    Chan { unread: 1, ..ch(LANTERN, "3400", "releases", "project", Kind::Announce) },
++    Chan { mentions: 1, unread: 5, topic: Some("Lantern dev chat. Read CONTRIBUTING.md first. Use `/ci status` to check builds. Be kind in reviews."), ..ch(LANTERN, "3401", "dev", "project", Kind::Text) },
++    ch(LANTERN, "3410", "flaky windows test", "project", Kind::Thread("3401")),
++    Chan { muted: true, unread: 30, ..ch(LANTERN, "3402", "github-feed", "project", Kind::Text) },
++    ch(LANTERN, "3403", "help", "project", Kind::Forum),
++    ch(LANTERN, "3404", "off-topic", "community", Kind::Text),
++    ch(LANTERN, "3420", "pairing", "community", Kind::Voice),
++    // study group
++    Chan { unread: 3, mentions: 1, ..ch(STUDY, "3500", "general", "", Kind::Text) },
++    ch(STUDY, "3501", "homework", "", Kind::Text),
++    ch(STUDY, "3520", "study room", "", Kind::Voice),
++];
++
++fn room_of(guild: &str, channel: &str) -> String {
++    discord::room_id(guild, channel)
++}
++
++fn chan(id: &str) -> Option<&'static Chan> {
++    CHANNELS
++        .iter()
++        .find(|chan| room_of(chan.guild, chan.id) == id)
++}
++
++/// The DMs: id, other people, name for a group, icon.
++struct Dm {
++    id: &'static str,
++    people: &'static [&'static str],
++    name: Option<&'static str>,
++    icon: Option<&'static str>,
++    unread: u64,
++    mentions: u64,
++    request: bool,
++}
++
++static DMS_LIST: &[Dm] = &[
++    // Bob's DM, as the old fixture had it: two unread, both counted.
++    Dm { id: "1600000000000000120", people: &["bob"], name: None, icon: None, unread: 2, mentions: 2, request: false },
++    Dm { id: "1600000000000000121", people: &["juno"], name: None, icon: None, unread: 3, mentions: 3, request: false },
++    Dm { id: "1600000000000000122", people: &["bob", "priya"], name: Some("Weekend plans"), icon: None, unread: 0, mentions: 0, request: false },
++    Dm { id: "1600000000000000123", people: &["kai", "rin", "marcus", "shadow"], name: Some("valo stack 🎯"), icon: Some("avatars/controller.png"), unread: 6, mentions: 0, request: false },
++    Dm { id: "1600000000000000124", people: &["marcus"], name: None, icon: None, unread: 0, mentions: 0, request: false },
++    Dm { id: "1600000000000000125", people: &["lux"], name: None, icon: None, unread: 0, mentions: 0, request: false },
++    Dm { id: "1600000000000000126", people: &["yasmin"], name: None, icon: None, unread: 0, mentions: 0, request: false },
++    Dm { id: "1600000000000000127", people: &["tomasz"], name: None, icon: None, unread: 0, mentions: 0, request: false },
++    Dm { id: "1600000000000000128", people: &["barty"], name: None, icon: None, unread: 0, mentions: 0, request: false },
++    Dm { id: "1600000000000000129", people: &["spam"], name: None, icon: None, unread: 1, mentions: 1, request: true },
++];
++
++fn dm_room_id(dm: &Dm) -> String {
++    room_of(DMS, dm.id)
++}
++
++// ---------------------------------------------------------------------------
++// Messages
++
++#[derive(Clone, Default)]
++struct M {
++    who: &'static str,
++    body: String,
++    /// Minutes before now, else a minute or two after the last.
++    ago: Option<u64>,
++    step: u64,
++    edited: bool,
++    pinned: bool,
++    reply: Option<usize>,
++    reactions: Vec<(&'static str, usize, bool)>,
++    users: Vec<&'static str>,
++    roles: Vec<&'static str>,
++    everyone: bool,
++    channels: Vec<&'static str>,
++    files: Vec<F>,
++    embed: Option<(Embed, Option<&'static str>, bool)>,
++    cards: Vec<Card>,
++    used: Option<(&'static str, &'static str)>,
++    notice: Option<(NoticeKind, &'static str)>,
++    thread: Option<(&'static str, &'static str, u64)>,
++    poll: Option<Poll>,
++    voice: Option<u64>,
++    forwarded: bool,
++    spoilers: bool,
++    blocked: bool,
++}
++
++#[derive(Clone)]
++enum F {
++    Image(&'static str),
++    Spoiler(&'static str),
++    Video(&'static str, &'static str),
++    Gif(&'static str),
++    File(&'static str, u64),
++    Sticker(&'static str),
++    /// A sticker with the address Discord's CDN gives it: its id is what plugins name it by.
++    StickerAt(&'static str, &'static str),
++    /// A file with an address, as a plugin reads it (name, size, url).
++    Doc(&'static str, u64, &'static str),
++}
++
++fn m(who: &'static str, body: &str) -> M {
++    M {
++        who,
++        body: body.into(),
++        step: 1,
++        ..M::default()
++    }
++}
++
++impl M {
++    fn ago(mut self, minutes: u64) -> Self {
++        self.ago = Some(minutes);
++        self
++    }
++    fn step(mut self, minutes: u64) -> Self {
++        self.step = minutes;
++        self
++    }
++    fn edited(mut self) -> Self {
++        self.edited = true;
++        self
++    }
++    fn pinned(mut self) -> Self {
++        self.pinned = true;
++        self
++    }
++    fn reply(mut self, to: usize) -> Self {
++        self.reply = Some(to);
++        self
++    }
++    fn react(mut self, list: &[(&'static str, usize, bool)]) -> Self {
++        self.reactions = list.to_vec();
++        self
++    }
++    fn at(mut self, key: &'static str) -> Self {
++        self.users.push(key);
++        self
++    }
++    fn role(mut self, name: &'static str) -> Self {
++        self.roles.push(name);
++        self
++    }
++    fn everyone(mut self) -> Self {
++        self.everyone = true;
++        self
++    }
++    fn chan(mut self, id: &'static str) -> Self {
++        self.channels.push(id);
++        self
++    }
++    fn file(mut self, file: F) -> Self {
++        self.files.push(file);
++        self
++    }
++    fn embed(mut self, embed: Embed, picture: Option<&'static str>, thumbnail: bool) -> Self {
++        self.embed = Some((embed, picture, thumbnail));
++        self
++    }
++    fn card(mut self, card: Card) -> Self {
++        self.cards.push(card);
++        self
++    }
++    fn used(mut self, by: &'static str, command: &'static str) -> Self {
++        self.used = Some((by, command));
++        self
++    }
++    fn notice(mut self, kind: NoticeKind, text: &'static str) -> Self {
++        self.notice = Some((kind, text));
++        self
++    }
++    fn thread(mut self, channel: &'static str, name: &'static str, count: u64) -> Self {
++        self.thread = Some((channel, name, count));
++        self
++    }
++    fn poll(mut self, poll: Poll) -> Self {
++        self.poll = Some(poll);
++        self
++    }
++    fn voice(mut self, ms: u64) -> Self {
++        self.voice = Some(ms);
++        self
++    }
++    fn forwarded(mut self) -> Self {
++        self.forwarded = true;
++        self
++    }
++    fn spoiler(mut self) -> Self {
++        self.spoilers = true;
++        self
++    }
++    fn blocked(mut self) -> Self {
++        self.blocked = true;
++        self
++    }
++}
++
++/// The server's custom emoji, by name, and whether each moves.
++static EMOJI: &[(&str, &str, bool)] = &[
++    ("pog", "emojis/pog.png", false),
++    ("kekw", "emojis/kekw.png", false),
++    ("catjam", "emojis/catjam.png", false),
++    ("blobheart", "emojis/blobheart.png", false),
++    ("thinkies", "emojis/thinkies.png", false),
++    ("sadge", "emojis/sadge.png", false),
++    ("based", "emojis/based.png", false),
++    ("shipit", "emojis/ship.png", false),
++    ("lgtm", "emojis/lgtm.png", false),
++    ("owl", "emojis/owl.png", false),
++    ("zoomies", "emojis/zoomies.gif", true),
++    ("partyblob", "emojis/partyblob.gif", true),
++    ("typing", "emojis/typing.gif", true),
++];
++
++fn custom_emoji(name: &str) -> Option<CustomEmoji> {
++    let (index, (name, path, animated)) = EMOJI
++        .iter()
++        .enumerate()
++        .find(|(_, (known, _, _))| *known == name)?;
++    Some(CustomEmoji {
++        text: format!(":{name}:"),
++        id: format!("17000000000000000{index:02}"),
++        animated: *animated,
++        usable: true,
++        picture: pic(path),
++    })
++}
++
++fn emoji_in(text: &str, out: &mut Vec<CustomEmoji>) {
++    for (name, _, _) in EMOJI {
++        if text.contains(&format!(":{name}:"))
++            && !out.iter().any(|emoji| emoji.text == format!(":{name}:"))
++            && let Some(emoji) = custom_emoji(name)
++        {
++            out.push(emoji);
++        }
++    }
++}
++
++const EPOCH_MS: u64 = 1_420_070_400_000;
++
++fn snowflake(ms: u64, n: u64) -> u64 {
++    ((ms.saturating_sub(EPOCH_MS)) << 22) | (n & 0x3f_ffff)
++}
++
++/// The fixture: built once per run, at the time it starts.
++pub(super) struct Rich {
++    now_s: u64,
++    rooms: Vec<Arc<ChatRoom>>,
++    servers: Vec<Arc<ChatServer>>,
++    messages: HashMap<String, Vec<Arc<ChatMessage>>>,
++    topics: HashMap<String, Arc<Topic>>,
++    threads: HashMap<String, Vec<ListedThread>>,
++    starters: HashMap<String, chat::PostStarters>,
++    forum_tags: HashMap<String, Vec<ForumTag>>,
++}
++
++static RICH: OnceLock<Rich> = OnceLock::new();
++
++fn rich() -> &'static Rich {
++    RICH.get_or_init(build)
++}
++
++/// The colour and icon of the highest coloured role a person has in a
++/// server.
++fn top_role(guild: &str, key: &str) -> Option<&'static RoleSpec> {
++    guild_of(guild)
++        .roles
++        .iter()
++        .find(|role| role.color.is_some() && role.holders.contains(&key))
++}
++
++fn guild_of(id: &str) -> &'static Guild {
++    guild(id)
++}
++
++/// The guild of a room, if it's in a server.
++fn room_guild(room: &str) -> Option<&'static str> {
++    let chan = chan(room)?;
++    Some(chan.guild)
++}
++
++fn build_messages(room: &str, guild: Option<&str>, list: Vec<M>, now_ms: u64) -> Vec<Arc<ChatMessage>> {
++    let mut out: Vec<Arc<ChatMessage>> = Vec::new();
++    let mut last_s = now_ms / 1000 - 3 * 86_400;
++    for (index, spec) in list.into_iter().enumerate() {
++        let person = &who(spec.who, index);
++        let seconds = match spec.ago {
++            Some(ago) => now_ms / 1000 - ago * 60,
++            None => last_s + spec.step * 60 + (index as u64 * 17) % 50,
++        }
++        .max(last_s + 1)
++        .min(now_ms / 1000 - 5);
++        last_s = seconds;
++        let item = format!("d:{}", snowflake(seconds * 1000, index as u64));
++        let role = guild.and_then(|guild| top_role(guild, person.key));
++        let color = role.and_then(|role| role.color);
++        let own = person.key == "me";
++        let mut body = spec.body.clone();
++        // Mentions, as the text says them.
++        let mut mentions = Vec::new();
++        let mut mentions_me = false;
++        for key in &spec.users {
++            let them = self::person(key);
++            let text = format!("@{}", them.name);
++            if *key == "me" {
++                mentions_me = true;
++            }
++            mentions.push((text, Target::User(them.id.into()), guild.and_then(|guild| top_role(guild, key)).and_then(|role| role.color)));
++        }
++        for name in &spec.roles {
++            let found = guild
++                .map(guild_of)
++                .and_then(|guild| guild.roles.iter().find(|role| role.name == *name));
++            if let Some(role) = found {
++                if role.holders.contains(&"me") {
++                    mentions_me = true;
++                }
++                mentions.push((format!("@{}", role.name), Target::Role(role.id.into()), role.color));
++            }
++        }
++        if spec.everyone {
++            mentions_me = true;
++            mentions.push(("@everyone".into(), Target::Everyone, None));
++        }
++        for channel in &spec.channels {
++            if let Some(chan) = CHANNELS.iter().find(|chan| chan.id == *channel) {
++                mentions.push((format!("#{}", chan.name), Target::Channel(room_of(chan.guild, chan.id)), None));
++            }
++        }
++        let mentions = mentions
++            .into_iter()
++            .map(|(text, target, color)| Mentioned {
++                at: body.match_indices(&text).map(|(at, _)| at).collect(),
++                text,
++                target,
++                color,
++            })
++            .collect();
++        // Files.
++        let mut attachments = Vec::new();
++        for file in &spec.files {
++            let attachment = |name: String, path: Option<&str>| {
++                let decoded = path.and_then(decode_attachment);
++                Attachment {
++                    name,
++                    size: Some(240_000 + (index as u64 * 7_919) % 900_000),
++                    image: decoded.is_some(),
++                    dimensions: decoded.as_ref().map(|(_, dims)| *dims),
++                    preview_failed: path.is_some() && decoded.is_none(),
++                    preview: decoded.map(|(picture, _)| picture),
++                    placement: Placement::Message,
++                    spoiler: false,
++                    video: false,
++                    audio: false,
++                    gif: None,
++                    url: None,
++                    description: None,
++                }
++            };
++            let name_of = |path: &str| path.rsplit('/').next().unwrap_or(path).to_owned();
++            attachments.push(match file {
++                F::Image(path) => attachment(name_of(path), Some(path)),
++                F::Spoiler(path) => Attachment {
++                    spoiler: true,
++                    ..attachment(format!("SPOILER_{}", name_of(path)), Some(path))
++                },
++                F::Gif(path) => attachment(name_of(path), Some(path)),
++                F::Video(poster, name) => Attachment {
++                    video: true,
++                    ..attachment((*name).into(), Some(poster))
++                },
++                F::File(name, size) => Attachment {
++                    size: Some(*size),
++                    ..attachment((*name).into(), None)
++                },
++                F::Sticker(path) => Attachment {
++                    placement: Placement::Sticker,
++                    ..attachment(name_of(path), Some(path))
++                },
++                F::StickerAt(path, id) => Attachment {
++                    placement: Placement::Sticker,
++                    url: Some(format!("https://media.discordapp.net/stickers/{id}.png").into()),
++                    ..attachment(name_of(path), Some(path))
++                },
++                F::Doc(name, size, url) => Attachment {
++                    size: Some(*size),
++                    url: Some((*url).into()),
++                    ..attachment((*name).into(), None)
++                },
++            });
++        }
++        let mut embeds = Vec::new();
++        if let Some((embed, picture, thumbnail)) = spec.embed.clone() {
++            if let Some(path) = picture
++                && let Some((preview, dims)) = decode_attachment(path)
++            {
++                attachments.push(Attachment {
++                    name: path.rsplit('/').next().unwrap_or(path).into(),
++                    size: None,
++                    image: true,
++                    dimensions: Some(dims),
++                    preview: Some(preview),
++                    preview_failed: false,
++                    placement: if thumbnail {
++                        Placement::Thumbnail(0)
++                    } else {
++                        Placement::Embed(0)
++                    },
++                    spoiler: false,
++                    video: embed.video,
++                    audio: false,
++                    gif: None,
++                    url: None,
++                    description: None,
++                });
++            }
++            embeds.push(embed);
++        }
++        let mut emoji = Vec::new();
++        emoji_in(&body, &mut emoji);
++        for (key, _, _) in &spec.reactions {
++            if let Some(name) = key.strip_prefix(':').and_then(|key| key.strip_suffix(':'))
++                && !emoji.iter().any(|emoji| emoji.text == *key)
++                && let Some(found) = custom_emoji(name)
++            {
++                emoji.push(found);
++            }
++        }
++        let reply = spec.reply.and_then(|to| out.get(to)).map(|to| Reply {
++            author: to.author.clone(),
++            avatar: to.avatar.clone(),
++            body: to.body.chars().take(140).collect(),
++            item: Some(to.item.clone()),
++            color: to.color,
++            emoji: Vec::new(),
++            tag: None,
++        });
++        let replies_to_me = spec
++            .reply
++            .and_then(|to| out.get(to))
++            .is_some_and(|to| to.own);
++        let used = spec.used.map(|(by, command)| {
++            let user = self::person(by);
++            UsedCommand {
++                user: user.name.into(),
++                sender: discord::sender_id(user.id),
++                avatar: avatar_of(user),
++                color: guild.and_then(|guild| top_role(guild, by)).and_then(|role| role.color),
++                name: format!("/{command}"),
++                slash: Some(command.split(' ').next().unwrap_or(command).into()),
++                target: None,
++            }
++        });
++        let thread = spec.thread.map(|(channel, name, count)| ThreadLink {
++            room: room_of(guild.unwrap_or(DMS), channel),
++            name: name.into(),
++            messages: Some(count),
++            recent: None,
++            active_ms: 0,
++            archived: false,
++        });
++        if spec.voice.is_some() && attachments.is_empty() {
++            attachments.push(Attachment {
++                name: "voice-message.ogg".into(),
++                size: Some(48_000),
++                image: false,
++                dimensions: None,
++                preview: None,
++                preview_failed: false,
++                placement: Placement::Message,
++                spoiler: false,
++                video: false,
++                audio: false,
++                gif: None,
++                url: None,
++                description: None,
++            });
++        }
++        if spec.notice.is_some() && body.is_empty() {
++            body = String::new();
++        }
++        let message = ChatMessage {
++            id: item.clone(),
++            item,
++            author: person.name.into(),
++            sender: discord::sender_id(person.id),
++            avatar: avatar_of(person),
++            color,
++            bot: person.bot,
++            formatted: has_markdown(&body) || !emoji.is_empty(),
++            body,
++            time: crate::clock::time(seconds),
++            timestamp: seconds,
++            own,
++            edited: spec.edited,
++            blocked: spec.blocked,
++            mentions_me: mentions_me && !own,
++            replies_to_me: replies_to_me && !own,
++            reply,
++            reactions: spec
++                .reactions
++                .iter()
++                .map(|(key, count, mine)| chat::Reaction {
++                    key: (*key).into(),
++                    count: *count,
++                    mine: *mine,
++                })
++                .collect(),
++            attachments,
++            embeds,
++            cards: spec.cards.clone(),
++            mentions,
++            emoji,
++            pinned: spec.pinned,
++            thread,
++            poll: spec.poll.clone(),
++            voice: spec.voice.map(|duration_ms| VoiceMessage {
++                duration_ms,
++                waveform: (0..64u32)
++                    .map(|i| (((i * 37 + 11) % 97) as u8).saturating_mul(2).saturating_add(40))
++                    .collect::<Vec<u8>>()
++                    .into(),
++            }),
++            notice: spec.notice.clone().map(|(kind, text)| Notice {
++                kind,
++                text: text.into(),
++            }),
++            forwarded: spec.forwarded,
++            spoilers: spec.spoilers,
++            used,
++            application_id: person.bot.then(|| person.id.into()),
++            can_edit: own,
++            can_delete: own,
++            ..sample_actions()
++        };
++        out.push(Arc::new(message));
++    }
++    let _ = room;
++    out
++}
++
++fn build() -> Rich {
++    let now_ms = fixture_now_ms();
++    let mut rooms: Vec<Arc<ChatRoom>> = Vec::new();
++    let mut servers: Vec<Arc<ChatServer>> = Vec::new();
++    let mut messages = HashMap::new();
++    for guild in GUILDS {
++        let mut channels = Vec::new();
++        for chan in CHANNELS.iter().filter(|chan| chan.guild == guild.id) {
++            let id = room_of(guild.id, chan.id);
++            let voice = matches!(chan.kind, Kind::Voice | Kind::Stage);
++            let mut room = ChatRoom {
++                voice,
++                encrypted: false,
++                category: chan.category.into(),
++                category_id: (!chan.category.is_empty())
++                    .then(|| Arc::from(format!("cat-{}-{}", guild.id, chan.category))),
++                muted: chan.muted,
++                mentions: chan.mentions,
++                read_only: matches!(chan.kind, Kind::Announce | Kind::Rules)
++                    && !(guild.id == LANTERN || guild.id == HANGOUT),
++                forum: matches!(chan.kind, Kind::Forum | Kind::Media) && chan.kind == Kind::Forum,
++                parent: match chan.kind {
++                    Kind::Thread(parent) => Some(room_of(guild.id, parent)),
++                    _ => None,
++                },
++                mark: ChannelMark {
++                    kind: match chan.kind {
++                        Kind::Announce => MarkKind::Announcement,
++                        Kind::Rules => MarkKind::Rules,
++                        Kind::Stage => MarkKind::Stage,
++                        Kind::Media => MarkKind::Media,
++                        _ => MarkKind::Plain,
++                    },
++                    private: chan.private,
++                    age_restricted: chan.nsfw,
++                },
++                people: voice_people(guild.id, chan.id),
++                voice_started: Some(now_ms / 1000 - 47 * 60),
++                ..preview_room(&id, chan.name, false, roster(guild.id).0.len() as u64 + roster(guild.id).1 as u64)
++            };
++            if room.people.is_empty() {
++                room.voice_started = None;
++            }
++            room.members = if voice {
++                room.people.len() as u64
++            } else {
++                room.members
++            };
++            if chan.kind == Kind::Media {
++                // Shown as a channel of pictures, its messages beside.
++                room.forum = false;
++            }
++            let list = conversation(guild.id, chan.id);
++            let built = build_messages(&id, Some(guild.id), list, now_ms);
++            if chan.unread > 0 && built.len() as u64 > chan.unread {
++                room.unread = chan.unread;
++                room.last_read = Some(built[built.len() - 1 - chan.unread as usize].item.clone());
++            } else if chan.unread > 0 {
++                room.unread = chan.unread;
++            }
++            if !built.is_empty() {
++                messages.insert(id.clone(), built);
++            }
++            channels.push(id);
++            rooms.push(Arc::new(room));
++        }
++        let tag = (guild.id == RAIDERS).then(|| ServerTag {
++            text: "NFR".into(),
++            badge: Some(pic("roles/bolt.png").into()),
++            guild: NonZeroU64::new(guild.id.parse().unwrap_or(1)),
++        });
++        let folder = (guild.id == RAIDERS || guild.id == LANTERN).then(|| ServerFolder {
++            id: "discord-folder:1".into(),
++            name: Some("grind".into()),
++            color: Some(0x5865f2),
++        });
++        servers.push(Arc::new(ChatServer {
++            id: discord::server_id(guild.id),
++            name: guild.name.into(),
++            channels,
++            discord: true,
++            muted: guild.id == LANTERN,
++            icon: guild.icon.map(pic),
++            tag,
++            folder,
++            community: guild.id == RAIDERS || guild.id == LANTERN,
++            banner: guild.banner.map(pic),
++            verified: guild.id == LANTERN,
++            boosts: guild.boosts,
++            events: match guild.id {
++                HANGOUT => vec![ServerEvent {
++                    id: "evt-1".into(),
++                    name: "movie night: the lake house (2006) 🎬".into(),
++                    start: (now_ms / 1000 + 2 * 86_400) as i64,
++                    location: Some("Lounge".into()),
++                    active: false,
++                    interested: 11,
++                }],
++                RAIDERS => vec![
++                    ServerEvent {
++                        id: "evt-2".into(),
++                        name: "Raid Night: Obsidian Keep".into(),
++                        start: (now_ms / 1000 - 1800) as i64,
++                        location: Some("Squad 1".into()),
++                        active: true,
++                        interested: 34,
++                    },
++                    ServerEvent {
++                        id: "evt-3".into(),
++                        name: "Community Town Hall".into(),
++                        start: (now_ms / 1000 + 5 * 86_400) as i64,
++                        location: Some("Town Hall".into()),
++                        active: false,
++                        interested: 58,
++                    },
++                ],
++                _ => vec![],
++            },
++            ..Default::default()
++        }));
++    }
++    // Folder servers sit together: Raiders then Lantern.
++    let order = [HANGOUT, RAIDERS, LANTERN, SKETCH, STUDY];
++    servers.sort_by_key(|server| {
++        order
++            .iter()
++            .position(|guild| discord::server_id(guild) == server.id)
++            .unwrap_or(9)
++    });
++    for dm in DMS_LIST {
++        let id = dm_room_id(dm);
++        let first = person(dm.people[0]);
++        let group = dm.people.len() > 1;
++        let acts = activities(first.key, now_ms);
++        let mut room = ChatRoom {
++            person: (!group).then(|| first.id.into()),
++            avatar: if group {
++                dm.icon.map(pic)
++            } else {
++                avatar_of(first)
++            },
++            presence: (!group).then_some(first.presence),
++            activity: (!group).then(|| activity_line(first, &acts)).flatten(),
++            activities: if group { Default::default() } else { acts },
++            mentions: dm.mentions,
++            request: dm.request,
++            category: if dm.request { "Spam".into() } else { String::new() },
++            decoration: (dm.people == ["bob"])
++                .then(|| Arc::from(pic("collectibles-shop/1144058522808614923/static"))),
++            nameplate: (dm.people == ["bob"]).then(|| {
++                Arc::new(Nameplate {
++                    picture: pic("collectibles-shop/1427463138646954035/static").into(),
++                    colors: Some([0x3b82c4, 0x8ec5ff]),
++                })
++            }),
++            encrypted: false,
++            ..preview_room(
++                &id,
++                dm.name.unwrap_or(first.name),
++                true,
++                dm.people.len() as u64 + 1,
++            )
++        };
++        let list = dm_conversation(dm.id);
++        let built = build_messages(&id, None, list, now_ms);
++        if dm.unread > 0 && built.len() as u64 > dm.unread {
++            room.unread = dm.unread;
++            room.last_read = Some(built[built.len() - 1 - dm.unread as usize].item.clone());
++        }
++        if dm.request {
++            room.preview = built.last().map(|last| {
++                Box::new(chat::RequestPreview {
++                    text: last.body.clone(),
++                    at: last.timestamp * 1000,
++                })
++            });
++        }
++        messages.insert(id.clone(), built);
++        rooms.push(Arc::new(room));
++    }
++    let mut topics = HashMap::new();
++    for chan in CHANNELS {
++        if let Some(text) = chan.topic {
++            let mut emoji = Vec::new();
++            emoji_in(text, &mut emoji);
++            topics.insert(
++                room_of(chan.guild, chan.id),
++                Arc::new(Topic {
++                    body: text.into(),
++                    mentions: vec![],
++                    emoji,
++                }),
++            );
++        }
++    }
++    let (threads, starters, forum_tags) = threads_and_posts(now_ms, &messages);
++    Rich {
++        now_s: now_ms / 1000,
++        rooms,
++        servers,
++        messages,
++        topics,
++        threads,
++        starters,
++        forum_tags,
++    }
++}
++
++fn voice_people(guild: &str, channel: &str) -> Vec<VoicePerson> {
++    let who: &[(&str, &str)] = match (guild, channel) {
++        // key, flags: s streaming, v video, m muted, d deafened, M server muted
++        (HANGOUT, "3120") => &[("bob", "s"), ("juno", ""), ("marcus", "m"), ("sofia", "d"), ("kai", "v")],
++        (HANGOUT, "3122") => &[("oskar", "md")],
++        (RAIDERS, "3220") => &[("shadow", ""), ("gregory", ""), ("rin", "M"), ("lux", "m"), ("minato", "m")],
++        (RAIDERS, "3221") => &[("kai", "s"), ("rin", ""), ("rory", "m"), ("dani", "v")],
++        (RAIDERS, "3222") => &[("marcus", "d")],
++        (SKETCH, "3320") => &[("nadia", "s"), ("pixel", "v"), ("juno", "m")],
++        (LANTERN, "3420") => &[("tomasz", "s"), ("theo", "")],
++        (STUDY, "3520") => &[("femi", "v"), ("clara", "m")],
++        _ => &[],
++    };
++    let mut people: Vec<VoicePerson> = who
++        .iter()
++        .map(|(key, flags)| {
++            let them = person(key);
++            VoicePerson {
++                id: them.id.into(),
++                name: them.name.into(),
++                avatar: avatar_of(them),
++                muted: flags.contains('m') || flags.contains('M') || flags.contains('d'),
++                deafened: flags.contains('d'),
++                server_muted: flags.contains('M'),
++                server_deafened: false,
++                streaming: flags.contains('s'),
++                video: flags.contains('v'),
++                elsewhere: false,
++                speaking_blocked: false,
++                style: None,
++                tag: None,
++                joined: None,
++            }
++        })
++        .collect();
++    if (guild, channel) == (RAIDERS, "3220") {
++        // An audience.
++        for index in 0..9 {
++            let them = crowd_person(index * 3);
++            people.push(VoicePerson {
++                id: them.id.into(),
++                name: them.name.into(),
++                avatar: avatar_of(&them),
++                muted: true,
++                ..Default::default()
++            });
++        }
++    }
++    people
++}
++
++fn threads_and_posts(
++    now_ms: u64,
++    messages: &HashMap<String, Vec<Arc<ChatMessage>>>,
++) -> (
++    HashMap<String, Vec<ListedThread>>,
++    HashMap<String, chat::PostStarters>,
++    HashMap<String, Vec<ForumTag>>,
++) {
++    let mut threads = HashMap::new();
++    let mut starters = HashMap::new();
++    let mut tags = HashMap::new();
++    let tp = |key: &str| {
++        let them = person(key);
++        ThreadPerson {
++            name: them.name.into(),
++            avatar: avatar_of(them).unwrap_or_default(),
++            color: None,
++        }
++    };
++    let listed = |room: String, name: &str, owner: &str, last_key: &str, last: &str, replies: u64, ago_min: u64, tags: &[&str], pinned: bool, unread: bool, members: &[&str]| {
++        let ms = now_ms - ago_min * 60_000;
++        ListedThread {
++            room,
++            name: name.into(),
++            private: false,
++            joined: unread,
++            archived: false,
++            last: snowflake(ms, 1),
++            active_ms: ms,
++            owner: Some(tp(owner)),
++            recent: Some(RecentMessage {
++                author: tp(last_key),
++                text: last.into(),
++                tag: None,
++            }),
++            members: members.len() as u32 + 1,
++            member_avatars: members
++                .iter()
++                .filter_map(|key| avatar_of(person(key)))
++                .collect(),
++            tags: tags.iter().map(|tag| (*tag).into()).collect(),
++            pinned,
++            replies,
++            opened: unread,
++            unread,
++            created_ms: ms - 3 * 86_400_000,
++        }
++    };
++    // Threads of text channels.
++    threads.insert(
++        room_of(HANGOUT, "3102"),
++        vec![listed(room_of(HANGOUT, "3110"), "Lake trip 🏕️", "priya", "dani", "i can fit 4 + the cooler", 14, 25, &[], false, true, &["priya", "dani", "bob", "juno"])],
++    );
++    threads.insert(
++        room_of(SKETCH, "3302"),
++        vec![listed(room_of(SKETCH, "3310"), "hands study 🖐️", "juno", "nadia", "the thumb is the whole secret honestly", 9, 140, &[], false, false, &["juno", "nadia", "pixel"])],
++    );
++    threads.insert(
++        room_of(LANTERN, "3401"),
++        vec![listed(room_of(LANTERN, "3410"), "flaky windows test", "theo", "tomasz", "ok it's the temp dir cleanup racing", 22, 50, &[], false, true, &["theo", "tomasz", "oskar"])],
++    );
++    // Forums: posts as threads, with tags and their first messages.
++    let forum = |room: String, list: Vec<(&str, &str, &str, &str, &str, u64, u64, Vec<&str>, bool, Option<&str>, Option<(&str, u64)>)>, forum_tags: Vec<ForumTag>| {
++        let mut posts = Vec::new();
++        let mut firsts = Vec::new();
++        for (index, (name, owner, last_key, last, first, replies, ago, tags, pinned, picture, reaction)) in list.into_iter().enumerate() {
++            let post = format!("{room}-post{index}");
++            posts.push(listed(post.clone(), name, owner, last_key, last, replies, ago, &tags, pinned, index == 1, &[owner, last_key]));
++            firsts.push((
++                post,
++                Some(PostStarter {
++                    author: tp(owner),
++                    text: first.into(),
++                    reaction: reaction.map(|(emoji, count)| {
++                        (
++                            ShownEmoji {
++                                text: emoji.into(),
++                                picture: None,
++                            },
++                            count,
++                        )
++                    }),
++                    picture: picture.map(pic),
++                    spoiler: false,
++                }),
++            ));
++        }
++        (posts, firsts, forum_tags)
++    };
++    let tag = |id: &str, name: &str, emoji: &str| ForumTag {
++        id: id.into(),
++        name: name.into(),
++        emoji: Some(ShownEmoji {
++            text: emoji.into(),
++            picture: None,
++        }),
++        moderated: false,
++    };
++    let (posts, firsts, forum_tags) = forum(
++        room_of(RAIDERS, "3207"),
++        vec![
++            ("📌 How to suggest things (read first)", "shadow", "shadow", "locked so it stays at the top", "One idea per post. Use the tags. Upvote with 👍, don't bump.", 3, 9000, vec!["t-meta"], true, None, Some(("👍", 41))),
++            ("Add a #screenshots channel separate from #clips", "lux", "rin", "+1, clips is all video anyway", "clips is mostly video now and screenshots get buried. separate channel pls", 18, 35, vec!["t-server"], false, None, Some(("👍", 27))),
++            ("Weekly raid schedule poll?", "kai", "gregory", "we can do a poll in announcements", "tue/thu/sat is rough for EU people, can we vote on times every month", 31, 120, vec!["t-events"], false, None, Some(("🔥", 12))),
++            ("Custom emoji ideas", "minato", "dani", "a crying pebble emoji would go hard", "post your ideas below. i can draw them 🎨", 47, 600, vec!["t-server", "t-fun"], false, Some("attachments/pixel-art.png"), Some(("😂", 19))),
++            ("Bot keeps timing out in Squad 2", "marcus", "shadow", "should be fixed now, let us know", "pebble's music cuts off after like 10 min every time", 6, 3000, vec!["t-bug"], false, None, None),
++        ],
++        vec![tag("t-meta", "meta", "📌"), tag("t-server", "server", "🛠️"), tag("t-events", "events", "📅"), tag("t-fun", "fun", "🎉"), tag("t-bug", "bug", "🐛")],
++    );
++    for (room, _) in &firsts {
++        let _ = messages.get(room);
++    }
++    threads.insert(room_of(RAIDERS, "3207"), posts);
++    starters.insert(room_of(RAIDERS, "3207"), firsts);
++    tags.insert(room_of(RAIDERS, "3207"), forum_tags);
++    let (posts, firsts, forum_tags) = forum(
++        room_of(SKETCH, "3303"),
++        vec![
++            ("first time trying gouache, be honest", "yasmin", "nadia", "your edges are lovely, push the darks more", "i have no idea what i'm doing with the greens. crit welcome!", 12, 45, vec!["c-paint", "c-help"], false, Some("attachments/drawing-final.png"), Some(("💖", 15))),
++            ("character sheet wip - proportions feel off", "juno", "pixel", "legs are a touch short, try 7.5 heads", "the torso keeps looking stretched and idk why", 8, 300, vec!["c-digital"], false, Some("attachments/drawing-wip.png"), Some(("👀", 6))),
++            ("pixel house, 64x64", "pixel", "minato", "the chimney smoke is so cute", "trying a limited palette (8 colours)", 5, 1500, vec!["c-pixel"], false, Some("attachments/pixel-art.png"), Some(("🔥", 9))),
++        ],
++        vec![tag("c-paint", "painting", "🎨"), tag("c-digital", "digital", "🖥️"), tag("c-pixel", "pixel art", "👾"), tag("c-help", "help wanted", "🙋")],
++    );
++    threads.insert(room_of(SKETCH, "3303"), posts);
++    starters.insert(room_of(SKETCH, "3303"), firsts);
++    tags.insert(room_of(SKETCH, "3303"), forum_tags);
++    let (posts, firsts, forum_tags) = forum(
++        room_of(LANTERN, "3403"),
++        vec![
++            ("Build fails on NixOS: cannot find -lxkbcommon", "barty", "tomasz", "add libxkbcommon to buildInputs, I'll update the docs", "Following the README on NixOS 25.05, cargo build dies at link time with `cannot find -lxkbcommon`.", 7, 80, vec!["h-build", "h-solved"], false, None, Some(("✅", 3))),
++            ("How do I write a plugin?", "yasmin", "oskar", "see docs/plugins.md, there's a template", "Is there an example plugin somewhere? The API docs are a bit thin.", 4, 900, vec!["h-question"], false, None, None),
++            ("Crash when resizing to 1px wide", "theo", "theo", "repro attached", "Drag the window to its smallest width and it panics in layout. Backtrace inside.", 2, 2400, vec!["h-bug"], false, Some("attachments/screenshot-code.png"), Some(("🐛", 2))),
++        ],
++        vec![tag("h-build", "build", "🔧"), tag("h-question", "question", "❓"), tag("h-bug", "bug", "🐛"), tag("h-solved", "solved", "✅")],
++    );
++    threads.insert(room_of(LANTERN, "3403"), posts);
++    starters.insert(room_of(LANTERN, "3403"), firsts);
++    tags.insert(room_of(LANTERN, "3403"), forum_tags);
++    (threads, starters, tags)
++}
++
++// ---------------------------------------------------------------------------
++// Members and profiles
++
++fn member(person: &Person, guild: Option<&str>, group: Option<String>, now_ms: u64) -> ChatMember {
++    let acts = activities(person.key, now_ms);
++    let top = guild.and_then(|guild| top_role(guild, person.key));
++    let icon_role = guild.and_then(|guild| {
++        guild_of(guild)
++            .roles
++            .iter()
++            .find(|role| role.icon.is_some() && role.holders.contains(&person.key))
++    });
++    let roles: Arc<[String]> = guild
++        .map(|guild| {
++            guild_of(guild)
++                .roles
++                .iter()
++                .filter(|role| role.holders.contains(&person.key))
++                .map(|role| role.id.to_owned())
++                .collect::<Vec<_>>()
++        })
++        .unwrap_or_default()
++        .into();
++    let (decoration, nameplate, style) = looks(person.key);
++    ChatMember {
++        id: person.id.into(),
++        bot: person.bot,
++        name: person.name.into(),
++        username: Some(person.user.into()),
++        role: Role::Member,
++        avatar: avatar_of(person),
++        decoration,
++        nameplate,
++        style,
++        group,
++        group_icon: None,
++        role_icon: icon_role.and_then(|role| role.icon).map(|icon| pic(icon).into()),
++        presence: Some(person.presence),
++        color: top.and_then(|role| role.color),
++        color_end: None,
++        activity: if person.presence == Offline {
++            None
++        } else {
++            activity_line(person, &acts)
++        },
++        activities: if person.presence == Offline {
++            Default::default()
++        } else {
++            acts
++        },
++        roles,
++        timed_out_until: None,
++        tag: (guild == Some(RAIDERS) && matches!(person.key, "kai" | "rin" | "shadow" | "me")).then(|| ServerTag {
++            text: "NFR".into(),
++            badge: Some(pic("roles/bolt.png").into()),
++            guild: NonZeroU64::new(RAIDERS.parse().unwrap_or(1)),
++        }),
++        boosting_since: (guild.is_some()
++            && guild
++                .map(guild_of)
++                .is_some_and(|guild| guild.roles.iter().any(|role| role.name == "Server Booster" && role.holders.contains(&person.key))))
++        .then(|| now_ms - 200 * 86_400_000),
++    }
++}
++
++/// Decoration, nameplate and name style of those who wear them.
++fn looks(key: &str) -> (Option<Arc<str>>, Option<Nameplate>, Option<Arc<NameStyle>>) {
++    let deco = |sku: &str| Some(Arc::from(pic(&format!("collectibles-shop/{sku}/static"))));
++    let plate = |sku: &str, colors: [u32; 2]| {
++        Some(Nameplate {
++            picture: pic(&format!("collectibles-shop/{sku}/static")).into(),
++            colors: Some(colors),
++        })
++    };
++    match key {
++        "bob" => (deco("1144058522808614923"), plate("1427463138646954035", [0x3b82c4, 0x8ec5ff]), None),
++        "juno" => (deco("1144056631374647458"), plate("1495807265175900180", [0x1f8a84, 0x8fe3d8]), Some(Arc::new(NameStyle::new(3, 2, &[0xff7eb3, 0x7a5cff])))),
++        "kai" => (deco("1154896005045694555"), None, None),
++        "dani" => (deco("1232071712695386162"), None, None),
++        "mei" => (None, plate("1409983105577783410", [0x9b2c6f, 0xf38bc4]), None),
++        "priya" => (None, plate("1379220459203072050", [0xd9a520, 0xffe58a]), None),
++        "lux" => (deco("1232071712695386162"), plate("1409983105577783410", [0x6d28d9, 0xc4b5fd]), Some(Arc::new(NameStyle::new(5, 2, &[0xf9a8d4, 0xa78bfa])))),
++        "shadow" => (deco("1144058844004233369"), None, Some(Arc::new(NameStyle::new(2, 3, &[0xff2d2d])))),
++        "me" => (deco("1144058522808614923"), plate("1495807265175900180", [0x1f8a84, 0x8fe3d8]), None),
++        _ => (None, None, None),
++    }
++}
++
++/// The members of a room, in Discord's groups.
++pub(super) fn members(room: &str) -> Option<Vec<ChatMember>> {
++    if !enabled() {
++        return None;
++    }
++    let now_ms = rich().now_s * 1000;
++    if let Some(dm) = DMS_LIST.iter().find(|dm| dm_room_id(dm) == room) {
++        let mut list: Vec<_> = std::iter::once("me")
++            .chain(dm.people.iter().copied())
++            .map(|key| member(person(key), None, None, now_ms))
++            .collect();
++        list.sort_by_key(|member| member.presence == Some(Offline));
++        return Some(list);
++    }
++    let guild = room_guild(room)?;
++    let (keys, crowd) = roster(guild);
++    let mut people: Vec<Person> = keys.iter().map(|key| *person(key)).collect();
++    people.extend((0..crowd).map(crowd_person));
++    let spec = guild_of(guild);
++    // Hoisted roles first, then online, then offline, as Discord lists them.
++    let mut placed = vec![false; people.len()];
++    let mut out = Vec::new();
++    for role in spec.roles.iter().filter(|role| role.hoist) {
++        let held: Vec<usize> = people
++            .iter()
++            .enumerate()
++            .filter(|(index, them)| !placed[*index] && them.presence != Offline && role.holders.contains(&them.key))
++            .map(|(index, _)| index)
++            .collect();
++        if held.is_empty() {
++            continue;
++        }
++        let heading = format!("{} - {}", role.name, held.len());
++        for index in held {
++            placed[index] = true;
++            let mut member = member(&people[index], Some(guild), Some(heading.clone()), now_ms);
++            member.group_icon = role.icon.map(|icon| pic(icon).into());
++            out.push(member);
++        }
++    }
++    let mut rest = |online: bool, out: &mut Vec<ChatMember>| {
++        let mut chosen: Vec<usize> = (0..people.len())
++            .filter(|index| !placed[*index] && (people[*index].presence != Offline) == online)
++            .collect();
++        chosen.sort_by_key(|index| people[*index].name.to_lowercase());
++        let heading = format!("{} - {}", if online { "Online" } else { "Offline" }, chosen.len());
++        for index in chosen {
++            placed[index] = true;
++            out.push(member(&people[index], Some(guild), Some(heading.clone()), now_ms));
++        }
++    };
++    rest(true, &mut out);
++    rest(false, &mut out);
++    Some(out)
++}
++
++fn badge(hash: &str, description: &str) -> ProfileBadge {
++    ProfileBadge {
++        description: description.into(),
++        icon: pic(&format!("badge-icons/{hash}.png")),
++        link: None,
++        level: None,
++    }
++}
++
++const NITRO: &str = "2ba85e8026a8614b640c2837bcdfe21b";
++const BRAVERY: &str = "8a88d63823d8a71cd5e390baa45efa02";
++const BRILLIANCE: &str = "011940fd013da3f7fb926e4a1cd2e618";
++const BALANCE: &str = "3aa41de486fa12454c3761e8e223442e";
++const ACTIVE_DEV: &str = "6bdc42827a38498929a4920da12695d9";
++const EARLY: &str = "7060786766c9c840eb3019e725d2b358";
++const BUG_HUNTER: &str = "2717692c7dca7289b35297368a940dd0";
++const QUEST: &str = "7d9ae358c8c5e118768335dbe68b4fb8";
++const BOT_DEV: &str = "6df5892e0f35b051f8b61eace34f4967";
++
++fn connection(kind: &str, name: &str, verified: bool) -> ProfileConnection {
++    ProfileConnection {
++        kind: kind.into(),
++        name: name.into(),
++        verified,
++        url: Some(match kind {
++            "github" => format!("https://github.com/{name}"),
++            "twitch" => format!("https://twitch.tv/{name}"),
++            "steam" => format!("https://steamcommunity.com/id/{name}"),
++            "spotify" => format!("https://open.spotify.com/user/{name}"),
++            "youtube" => format!("https://youtube.com/@{name}"),
++            _ => format!("https://example.com/{name}"),
++        }),
++        since: Some("Mar 4, 2021".into()),
++    }
++}
++
++/// A person's full profile, as the room `room` shows them.
++pub(super) fn profile(user: &str, room: &str) -> Option<Profile> {
++    if !enabled() {
++        return None;
++    }
++    let now_ms = rich().now_s * 1000;
++    let them = PEOPLE
++        .iter()
++        .copied()
++        .chain((0..CROWD.len()).map(crowd_person))
++        .find(|person| person.id == user)?;
++    let key = them.key;
++    let acts = activities(key, now_ms);
++    let (decoration, _, style) = looks(key);
++    let guild = room_guild(room);
++    let pr = |pronouns: &str, bio: &str| (pronouns.to_owned(), bio.to_owned());
++    let (pronouns, bio) = match key {
++        "bob" => pr("he/him", "Plays bass in a **ska** band. Ask me about https://example.com/gigs"),
++        "me" => pr("they/them", "chem major, part-time pixel goblin 🐦\nbuilding stuff in **lantern** when i should be studying\n> it's not procrastination if it compiles"),
++        "juno" => pr("she/her", "illustration student 🎨 runs on iced coffee\nmy cat is the main character\n\n**commissions:** closed (exams)\n||yes i'll draw your OC eventually||"),
++        "marcus" => pr("he/him", "bass in **the late bloomers** 🎸 next gig → https://example.com/gigs\nhardstuck plat. don't ask"),
++        "priya" => pr("she/her", "plant mom (14 and counting) 🌿\nwill send you songs at 2am"),
++        "theo" => pr("he/him", "i fix computers so you don't have to\nno i will not fix your printer"),
++        "sofia" => pr("she/they", "djing my friends' parties, mostly 🎧"),
++        "kai" => pr("they/them", "frog enthusiast 🐸 · valorant at night, sleep never"),
++        "mei" => pr("she/her", "barista by day, lo-fi playlist curator by night ☕"),
++        "rory" => pr("he/him", "nocturnal. the cat's name is Pepper"),
++        "dani" => pr("she/her", "road trips > everything 🚗"),
++        "oskar" => pr("he/him", "builds keyboards, breaks builds\n`cargo clippy -- -D warnings` enjoyer"),
++        "lena" => pr("she/her", "corgi mom 🐕 · ask me about Biscuit"),
++        "yasmin" => pr("هي", "مصممة ومطورة 🌙\nأحب القهوة والخطوط العربية\n*designer & dev* · Amman → Berlin"),
++        "minato" => pr("he/him", "絵を描くのが好き 🎨 / i draw things\n日本語・English OK"),
++        "lux" => pr("she/her", "✨ main character energy ✨\n💜 twitch affiliate · 🎮 · 🌸\n**dms closed sorry**"),
++        "shadow" => pr("", "GUILD MASTER OF NIGHTFALL RAIDERS ⚔️\nLIVE MON-FRI 7PM → https://twitch.tv/shadowreaper2009\ndont dm me for carries"),
++        "barty" => pr("he/him", "Retired chemistry teacher. I contribute to open source to keep the mind sharp, and I sign my commit messages. Proud grandfather of four, amateur ornithologist, and the only person in this server who still reads man pages for fun. If you see a typo in the docs, it was probably me who fixed it, and if you see a new typo, it was probably also me. I am told this bio is too long. I respectfully disagree. **Favourite element:** bismuth, for the colours."),
++        "ari" => pr("", "hi"),
++        "tomasz" => pr("he/him", "maintainer of **lantern** 🏮\nrust, nix, coffee. reviews within 48h\nhttps://example.com/tomasz"),
++        "nadia" => pr("she/her", "illustrator · curator at Sketchbook Club ✏️\n**commissions open!** rates in my link\n`#ff9f43` is my favourite colour"),
++        "femi" => pr("he/him", "chem 201 survivor (hopefully)"),
++        "clara" => pr("she/her", "pre-med. send flashcards 🧪"),
++        "gregory" => pr("", "g"),
++        "moth" => pr("", "A small helper bot for the hangout. `/help` to see commands."),
++        "lanternci" => pr("", "Builds and tests every pull request to lantern. Not a person."),
++        "pebble" => pr("", "music · moderation · fun\n`/play` `/queue` `/rank`"),
++        _ => (String::new(), String::new()),
++    };
++    let banner = |path: &str| Some(pic(path));
++    let (banner, accent, theme): (Option<String>, Option<u32>, Option<[u32; 2]>) = match key {
++        "bob" => (None, Some(0x2a9d8f), None),
++        "me" => (banner("banners/synthwave.png"), None, Some([0x1f3d4d, 0x8ec5ff])),
++        "juno" => (banner("banners/city-night.jpg"), None, Some([0x3d1a40, 0xe8833a])),
++        "marcus" => (banner("banners/lookout.jpg"), None, Some([0x14213d, 0x3a6ea5])),
++        "priya" => (banner("banners/sky.jpg"), None, Some([0x9cb48a, 0xf1e9d2])),
++        "theo" => (banner("banners/milky-way.jpg"), None, None),
++        "sofia" => (banner("banners/rain-bokeh.jpg"), None, None),
++        "kai" => (banner("banners/pines.jpg"), None, Some([0x1f3d2b, 0x7fd16b])),
++        "mei" => (banner("banners/sunflowers.jpg"), None, Some([0xc98a5e, 0x3b2418])),
++        "rory" => (None, Some(0x3a3f58), None),
++        "dani" => (banner("banners/beach.jpg"), None, None),
++        "oskar" => (banner("banners/harbour.jpg"), None, None),
++        "lena" => (None, Some(0xe3a857), None),
++        "yasmin" => (banner("banners/waves.png"), None, Some([0x2b2d42, 0xef8354])),
++        "minato" => (banner("banners/stars.png"), None, None),
++        "lux" => (banner("banners/aurora.gif"), None, Some([0x6d28d9, 0xf9a8d4])),
++        "shadow" => (banner("banners/circuit.png"), None, Some([0x1a0000, 0xff2d2d])),
++        "barty" => (banner("banners/paper.png"), None, None),
++        "tomasz" => (banner("banners/circuit.png"), None, None),
++        "nadia" => (banner("banners/confetti.png"), None, Some([0xfff1e0, 0xff9f43])),
++        "clara" => (None, Some(0x74b9ff), None),
++        _ => (None, None, None),
++    };
++    let badges = match key {
++        "me" => vec![badge(NITRO, "Subscriber since Jan 2, 2023"), badge(BALANCE, "HypeSquad Balance"), badge(ACTIVE_DEV, "Active Developer"), badge(QUEST, "Completed a Quest")],
++        "bob" => vec![badge(BRAVERY, "HypeSquad Bravery"), badge(NITRO, "Subscriber since Aug 9, 2022")],
++        "juno" => vec![badge(NITRO, "Subscriber since Feb 14, 2021"), badge(BRILLIANCE, "HypeSquad Brilliance")],
++        "marcus" => vec![badge(BRAVERY, "HypeSquad Bravery")],
++        "kai" => vec![badge(BALANCE, "HypeSquad Balance"), badge(QUEST, "Completed a Quest")],
++        "lux" => vec![badge(NITRO, "Subscriber since Jun 1, 2020"), badge(BRILLIANCE, "HypeSquad Brilliance"), badge(QUEST, "Completed a Quest")],
++        "shadow" => vec![badge(NITRO, "Subscriber since Dec 25, 2019"), badge(BRAVERY, "HypeSquad Bravery"), badge(EARLY, "Early Supporter")],
++        "tomasz" => vec![badge(ACTIVE_DEV, "Active Developer"), badge(BUG_HUNTER, "Discord Bug Hunter"), badge(EARLY, "Early Supporter")],
++        "oskar" => vec![badge(ACTIVE_DEV, "Active Developer")],
++        "barty" => vec![badge(EARLY, "Early Supporter")],
++        "moth" | "lanternci" | "pebble" => vec![badge(BOT_DEV, "Early Verified Bot Developer")],
++        "nadia" | "yasmin" => vec![badge(BRILLIANCE, "HypeSquad Brilliance")],
++        _ => vec![],
++    };
++    let connections = match key {
++        "me" => vec![connection("github", "wrenexe", true), connection("spotify", "wren", true), connection("steam", "wrenpixel", false)],
++        "bob" => vec![connection("spotify", "bobplaysbass", true), connection("steam", "bob_factory", false)],
++        "shadow" => vec![connection("twitch", "shadowreaper2009", true), connection("youtube", "shadowreaper", true), connection("steam", "xXshadowXx", false)],
++        "lux" => vec![connection("twitch", "luxxie", true)],
++        "tomasz" => vec![connection("github", "tomasz-dev", true), connection("mastodon", "tomasz@example.social", false)],
++        "oskar" => vec![connection("github", "oskr", true)],
++        "kai" => vec![connection("steam", "kaiwaves", false), connection("spotify", "kaiwaves", false)],
++        "sofia" => vec![connection("spotify", "sofi.wav", true), connection("soundcloud", "sofiwav", false)],
++        _ => vec![],
++    };
++    let my_servers = |key: &str| -> Vec<ProfileServer> {
++        GUILDS
++            .iter()
++            .filter(|guild| roster(guild.id).0.contains(&key) && roster(guild.id).0.contains(&"me"))
++            .map(|guild| ProfileServer {
++                id: discord::server_id(guild.id),
++                name: guild.name.into(),
++                icon: guild.icon.map(pic),
++                banner: guild.banner.map(pic),
++                members: Some(roster(guild.id).0.len() as u64 + roster(guild.id).1 as u64),
++                channels: CHANNELS.iter().filter(|chan| chan.guild == guild.id).count(),
++                nick: (key == "marcus" && guild.id == RAIDERS).then(|| "marky".into()),
++            })
++            .collect()
++    };
++    let friends: Vec<ProfileFriend> = FRIENDS
++        .iter()
++        .filter(|(friend, _)| *friend != key && key != "me" && !matches!(key, "moth" | "lanternci" | "pebble" | "spam"))
++        .take(match key {
++            "ari" | "gregory" => 0,
++            "barty" => 1,
++            _ => 5,
++        })
++        .map(|(friend, _)| {
++            let friend = person(friend);
++            ProfileFriend {
++                id: friend.id.into(),
++                name: friend.name.into(),
++                avatar: avatar_of(friend),
++            }
++        })
++        .collect();
++    let roles = guild
++        .map(|guild| {
++            guild_of(guild)
++                .roles
++                .iter()
++                .filter(|role| role.holders.contains(&key))
++                .map(|role| ProfileRole {
++                    id: role.name.into(),
++                    name: role.name.into(),
++                    color: role.color,
++                })
++                .collect()
++        })
++        .unwrap_or_default();
++    Some(Profile {
++        id: them.id.into(),
++        name: them.name.into(),
++        handle: them.user.into(),
++        avatar: avatar_of(&them),
++        decoration,
++        style,
++        effect: (key == "bob").then(|| "1500000000000000010".into()),
++        theme,
++        banner,
++        accent,
++        pronouns,
++        bio,
++        presence: Some(them.presence),
++        activity: activity_line(&them, &acts),
++        activities: acts,
++        roles,
++        created: Some(
++            match key {
++                "shadow" | "barty" => "Jul 13, 2016",
++                "tomasz" | "juno" => "Mar 2, 2018",
++                "ari" => "Nov 2, 2026",
++                _ => "Sep 19, 2020",
++            }
++            .into(),
++        ),
++        joined: guild.map(|_| "Apr 11, 2023".into()),
++        server_name: guild.map(|guild| guild_of(guild).name.to_owned()).unwrap_or_default(),
++        server_icon: guild.and_then(|guild| guild_of(guild).icon).map(pic),
++        servers: my_servers(key),
++        friends,
++        tag: (matches!(key, "kai" | "rin" | "shadow" | "me")).then(|| ServerTag {
++            text: "NFR".into(),
++            badge: Some(pic("roles/bolt.png").into()),
++            guild: NonZeroU64::new(RAIDERS.parse().unwrap_or(1)),
++        }),
++        badges,
++        note: match key {
++            "bob" => "owes me 5 bucks for pizza".into(),
++            "barty" => "the bismuth guy".into(),
++            _ => String::new(),
++        },
++        connections,
++        recent_asked: true,
++        recent_came: true,
++        board_asked: true,
++        board_named: true,
++        ..Default::default()
++    })
++}
++
++/// A fixture channel's threads, or a forum's posts.
++pub(super) fn threads_of(room: &str) -> Option<Vec<ListedThread>> {
++    enabled().then(|| rich().threads.get(room).cloned()).flatten()
++}
++
++/// A fixture forum's tags.
++pub(super) fn forum_tags(room: &str) -> Option<Vec<ForumTag>> {
++    enabled().then(|| rich().forum_tags.get(room).cloned()).flatten()
++}
++
++/// Friends by key, and when they became friends (days ago).
++static FRIENDS: &[(&str, u64)] = &[
++    ("bob", 900), ("juno", 1200), ("marcus", 800), ("priya", 700), ("theo", 650), ("sofia", 400),
++    ("kai", 380), ("mei", 300), ("rory", 290), ("dani", 200), ("oskar", 180), ("lena", 150),
++    ("yasmin", 120), ("minato", 90), ("lux", 60), ("tomasz", 45), ("barty", 30), ("femi", 20),
++    ("clara", 20), ("rin", 10),
++];
++
++// ---------------------------------------------------------------------------
++// The application's side
++
++impl Application {
++    /// Fills the preview with the fixture in place of the stock sample.
++    pub(super) fn start_rich_preview(&mut self) -> Vec<Effect> {
++        let fixture = rich();
++        let now_ms = fixture.now_s * 1000;
++        self.state.preview = true;
++        self.state.servers = fixture.servers.clone();
++        self.state.rooms = fixture.rooms.clone();
++        self.state.list_changes = self.state.list_changes.wrapping_add(1);
++        for (room, list) in &fixture.messages {
++            self.samples.insert(room.clone(), list.clone());
++        }
++        let me = person("me");
++        self.state.account_name = Some(me.name.into());
++        self.state.account_username = Some(me.user.into());
++        self.state.account_avatar = avatar_of(me);
++        let (decoration, nameplate, _) = looks("me");
++        self.state.account_decoration = decoration;
++        self.state.account_nameplate = nameplate;
++        self.state.account_profile = profile(ME, "").map(Arc::new);
++        self.state.discord_presence = Some("online".into());
++        self.state.custom_status = Some(chat::CustomStatus {
++            text: "finals szn".into(),
++            emoji: Some("📚".into()),
++            emoji_id: None,
++            expires_at_ms: None,
++        });
++        self.state.friends = FRIENDS
++            .iter()
++            .map(|(key, days)| {
++                let them = person(key);
++                let acts = activities(key, now_ms);
++                chat::Friend {
++                    id: them.id.into(),
++                    name: if *key == "marcus" { "marky".into() } else { them.name.into() },
++                    nickname: (*key == "marcus").then(|| "marky".into()),
++                    avatar: avatar_of(them),
++                    presence: Some(them.presence),
++                    activity: activity_line(them, &acts),
++                    activities: acts,
++                    since: Some(now_ms - days * 86_400_000),
++                    decoration: None,
++                    style: None,
++                }
++            })
++            .collect();
++        self.state.discord_friends = FRIENDS
++            .iter()
++            .map(|(key, _)| person(key).id.to_owned())
++            .collect::<Vec<_>>()
++            .into();
++        let request = |key: &str, incoming: bool, spam: bool| {
++            let them = person(key);
++            chat::FriendRequest {
++                id: them.id.into(),
++                name: them.name.into(),
++                avatar: avatar_of(them),
++                incoming,
++                spam,
++            }
++        };
++        self.state.friend_requests = vec![
++            request("pixel", true, false),
++            request("nadia", true, false),
++            request("shadow", false, false),
++            request("ari", true, true),
++        ];
++        let spam = person("spam");
++        self.state.discord_blocked = vec![chat::Blocked {
++            id: "1400000000000000099".into(),
++            name: "totally_real_steam_admin".into(),
++            username: Some("steam.support.0x".into()),
++            avatar: avatar_of(spam),
++        }];
++        // The profile effect Bob wears.
++        let layer = |name: &str, start, duration, looped| chat::EffectLayer {
++            src: format!("{}{}", pic(&format!("collectibles-shop/1500000000000000010/effect/{name}")), chat::EFFECT_PICTURE),
++            x: 0,
++            y: 0,
++            start,
++            duration,
++            looped,
++            loop_delay: 0,
++        };
++        self.state.profile_effects.push(Arc::new(chat::ProfileEffect {
++            sku: "1500000000000000010".into(),
++            still: None,
++            layers: vec![layer("intro", 0, 2400, false), layer("loop", 2400, 4000, true)],
++        }));
++        // Every picture the fixture shows, at once: there's no backend.
++        self.preload_rich_pictures();
++        let general = room_of(HANGOUT, "3102");
++        self.state.navigation = Navigation::Server(discord::server_id(HANGOUT));
++        self.select(general)
++    }
++
++    fn preload_rich_pictures(&mut self) {
++        let fixture = rich();
++        let mut urls: Vec<String> = Vec::new();
++        let mut add = |url: Option<&str>| {
++            if let Some(url) = url
++                && url.starts_with(SCHEME)
++                && !urls.iter().any(|known| known == url)
++            {
++                urls.push(url.to_owned());
++            }
++        };
++        for person in PEOPLE.iter().copied().chain((0..CROWD.len()).map(crowd_person)) {
++            add(avatar_of(&person).as_deref());
++            let (decoration, nameplate, _) = looks(person.key);
++            add(decoration.as_deref());
++            add(nameplate.as_ref().map(|plate| &*plate.picture));
++            for act in activities(person.key, fixture_now_ms()).iter() {
++                add(act.large_image.as_deref());
++            }
++            if let Some(profile) = profile(person.id, "") {
++                add(profile.banner.as_deref());
++                for badge in &profile.badges {
++                    add(Some(&badge.icon));
++                }
++            }
++        }
++        for server in &fixture.servers {
++            add(server.icon.as_deref());
++            add(server.banner.as_deref());
++            if let Some(tag) = &server.tag {
++                add(tag.badge.as_deref());
++            }
++        }
++        for room in &fixture.rooms {
++            add(room.avatar.as_deref());
++        }
++        for guild in GUILDS {
++            for role in guild.roles {
++                add(role.icon.map(pic).as_deref());
++            }
++        }
++        for (_, path, _) in EMOJI {
++            add(Some(&pic(path)));
++        }
++        for list in fixture.starters.values() {
++            for (_, starter) in list {
++                add(starter.as_ref().and_then(|starter| starter.picture.as_deref()));
++            }
++        }
++        for effect in &self.state.profile_effects.clone() {
++            for url in effect.pictures() {
++                add(Some(url));
++            }
++        }
++        for url in urls {
++            if let Some(picture) = decode_url(&url) {
++                self.state.pictures.insert(url.clone(), Arc::new(picture));
++                // Its moving version too, which rows play when pointed at.
++                if url.contains("/collectibles-shop/") && url.ends_with("/static") {
++                    let animated = format!("{}/animated", url.trim_end_matches("/static"));
++                    if let Some(moving) = decode_url(&animated) {
++                        self.state.pictures.insert(animated, Arc::new(moving));
++                    }
++                }
++            }
++        }
++        self.state.picture_changes += 1;
++    }
++
++    /// Answers, from the fixture, what the backend would have: the preview
++    /// has none. Anything else it would have done quietly does nothing.
++    pub(super) fn rich_backend(&mut self, command: &Command) {
++        match command {
++            Command::Discord(DiscordCommand::Pictures(urls)) => {
++                for url in urls {
++                    if let Some(picture) = decode_url(url) {
++                        let _ = self.apply(Event::Picture {
++                            url: url.clone(),
++                            picture: Arc::new(picture),
++                        });
++                    }
++                }
++            }
++            Command::Discord(DiscordCommand::Threads {
++                room,
++                query,
++                offset,
++                tags,
++                ..
++            }) => {
++                let fixture = rich();
++                let list = fixture.threads.get(room).cloned().unwrap_or_default();
++                let list = match query {
++                    Some(query) => list
++                        .into_iter()
++                        .filter(|thread| thread.name.to_lowercase().contains(&query.to_lowercase()))
++                        .collect(),
++                    None => list,
++                };
++                let starters = fixture.starters.get(room).cloned().unwrap_or_default();
++                let _ = self.apply(Event::Threads {
++                    room: room.clone(),
++                    query: query.clone(),
++                    offset: *offset,
++                    result: Ok((if *offset == 0 { list } else { vec![] }, false)),
++                    starters,
++                    tags: tags.clone(),
++                });
++            }
++            Command::Discord(DiscordCommand::Posts { room, posts }) => {
++                let fixture = rich();
++                let starters = fixture
++                    .starters
++                    .get(room)
++                    .map(|list| {
++                        list.iter()
++                            .filter(|(post, _)| posts.contains(post))
++                            .cloned()
++                            .collect()
++                    })
++                    .unwrap_or_default();
++                let _ = self.apply(Event::Posts {
++                    room: room.clone(),
++                    result: Ok(starters),
++                });
++            }
++            Command::Discord(DiscordCommand::Pins { room }) => {
++                let pinned = self
++                    .samples
++                    .get(room)
++                    .map(|list| {
++                        list.iter()
++                            .rev()
++                            .filter(|message| message.pinned)
++                            .map(|message| (**message).clone())
++                            .collect()
++                    })
++                    .unwrap_or_default();
++                let _ = self.apply(Event::Pins {
++                    room: room.clone(),
++                    result: Ok(pinned),
++                });
++            }
++            _ => {}
++        }
++    }
++
++    /// What showing a room in the rich preview adds: its topic, a forum's
++    /// posts, and who's typing; and it's read.
++    pub(super) fn show_rich_room(&mut self, id: &str) -> Vec<Effect> {
++        let fixture = rich();
++        let mut effects = vec![];
++        if let Some(topic) = fixture.topics.get(id) {
++            self.state.topic = Some(topic.clone());
++        }
++        let forum = self
++            .state
++            .rooms
++            .iter()
++            .any(|room| room.id == id && room.forum);
++        if forum {
++            self.state.room_ready = true;
++            effects.extend(self.show_forum(id.to_owned()));
++        }
++        let typing: &[&str] = if id == room_of(HANGOUT, "3102") {
++            &["kai", "Dani"]
++        } else if id == room_of(RAIDERS, "3203") {
++            &["Nova", "jaxon_", "ghostie", "Tyler"]
++        } else {
++            &[]
++        };
++        let typing: Vec<String> = typing
++            .iter()
++            .map(|key| {
++                PEOPLE
++                    .iter()
++                    .find(|them| them.key == *key)
++                    .map_or((*key).to_owned(), |them| them.name.to_owned())
++            })
++            .collect();
++        if !typing.is_empty() {
++            self.state.typing.insert(id.to_owned(), typing);
++        }
++        // The "New" divider, which the backend's timeline would place.
++        effects.extend(self.place_unread());
++        effects
++    }
++
++    /// Fills a profile opened in the rich preview.
++    pub(super) fn fill_rich_profile(&mut self, room: &str) {
++        let Some(view) = self.state.profile.as_mut().map(Arc::make_mut) else {
++            return;
++        };
++        if let Some(full) = profile(&view.profile.id, room) {
++            view.profile = full;
++            view.loading = false;
++        }
++    }
++
++    /// Fills the profile beside a DM.
++    pub(super) fn fill_rich_panel(&mut self, room: &str) {
++        let Some(view) = self.state.panel_profile.as_mut().map(Arc::make_mut) else {
++            return;
++        };
++        if let Some(full) = profile(&view.profile.id, room) {
++            view.profile = full;
++            view.loading = false;
++        }
++    }
++
++    /// The people already in a voice channel the preview joins.
++    pub(super) fn rich_call_people(&self, room: &str) -> Vec<voice::Participant> {
++        let Some(room) = self.state.rooms.iter().find(|known| known.id == room) else {
++            return vec![];
++        };
++        room.people
++            .iter()
++            .enumerate()
++            .map(|(index, them)| voice::Participant {
++                id: format!("preview-{}", them.id),
++                user: them.name.clone(),
++                person: them.id.clone(),
++                local: false,
++                muted: them.muted,
++                deafened: them.deafened,
++                server_muted: them.server_muted,
++                server_deafened: them.server_deafened,
++                speaking: !them.muted && index % 2 == 1,
++                connected: true,
++                problem: None,
++                streaming: them.streaming,
++                video: them.video.then(|| still_feed(them.avatar.as_deref())),
++                avatar: them.avatar.clone(),
++                speaking_blocked: false,
++            })
++            .collect()
++    }
++}
++
++/// A camera that shows one still: a fixture picture, large.
++fn still_feed(avatar: Option<&str>) -> crate::picture::Feed {
++    let feed = crate::picture::Feed::new();
++    let picture = std::fs::read(assets().join("attachments/clip-poster.jpg"))
++        .ok()
++        .and_then(|data| chat::decode_picture(&data, 640, 360))
++        .or_else(|| avatar.and_then(decode_url));
++    if let Some(picture) = picture {
++        let (width, height) = (picture.width, picture.height);
++        let bytes = picture.rgba.to_vec();
++        feed.write(width, height, |rgba| {
++            let len = rgba.len().min(bytes.len());
++            rgba[..len].copy_from_slice(&bytes[..len]);
++        });
++    }
++    feed
++}
++
++include!("preview_rich_talk.rs");
++
++
++/// The fixture's "now", fixed for the whole process (plugin-look shots): every
++/// fresh app of a run draws the same times, so a pixel diff against a baseline
++/// shows the plugin and not a minute going by.
++pub(crate) fn fixture_now_ms() -> u64 {
++    static NOW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    // The same in every run too (2026-11-29 05:16:00 EST, the first full run's minute), so a baseline from one
++    // run and a shot from another differ by the plugin only; the environment
++    // overrides it.
++    *NOW.get_or_init(|| {
++        std::env::var("YAPFAST_FIXTURE_NOW_MS")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(1_795_947_360_000)
++    })
++}
+diff --git a/crates/yapfast-core/src/application/preview_rich_talk.rs b/crates/yapfast-core/src/application/preview_rich_talk.rs
+new file mode 100644
+index 000000000..3b3682587
+--- /dev/null
++++ b/crates/yapfast-core/src/application/preview_rich_talk.rs
+@@ -0,0 +1,525 @@
++// What people say in the rich preview: included into preview_rich.rs.
++// LOCAL TEST FIXTURE, never in a PR. Everyone is made up.
++
++const DAY: u64 = 1440;
++
++fn embed(provider: &str, title: &str, url: &str, description: &str, color: Option<u32>) -> Embed {
++    Embed {
++        color,
++        provider: provider.into(),
++        title: title.into(),
++        url: url.into(),
++        description: description.into(),
++        ..Embed::default()
++    }
++}
++
++fn button(label: &str, style: ButtonStyle, url: Option<&str>) -> CardButton {
++    CardButton {
++        label: label.into(),
++        style,
++        url: url.map(Into::into),
++        custom_id: url.is_none().then(|| format!("btn-{label}")),
++        sku_id: None,
++        disabled: false,
++    }
++}
++
++fn text_row(text: &str) -> CardRow {
++    CardRow::Text {
++        text: text.into(),
++        beside: None,
++    }
++}
++
++fn poll(question: &str, answers: &[(&str, &str, usize, bool)], hours_left: u64, now_s: u64) -> Poll {
++    Poll {
++        question: question.into(),
++        answers: answers
++            .iter()
++            .enumerate()
++            .map(|(index, (emoji, text, votes, mine))| PollAnswer {
++                id: index as u64 + 1,
++                text: (*text).into(),
++                emoji: (!emoji.is_empty()).then(|| (*emoji).into()),
++                votes: *votes,
++                mine: *mine,
++            })
++            .collect(),
++        expiry: Some(now_s + hours_left * 3600),
++        finalized: false,
++        multiselect: false,
++        can_end: false,
++    }
++}
++
++fn now_s() -> u64 {
++    super::preview_rich::fixture_now_ms() / 1000
++}
++
++fn conversation(guild: &str, channel: &str) -> Vec<M> {
++    match (guild, channel) {
++        (HANGOUT, "3100") => vec![
++            m("juno", "# welcome to the hangout 🌙\nhi!! this is just us. a few rules so it stays nice:\n\n1. be kind. roast with love only\n2. spoilers go in #spoilers, tagged\n3. no selling stuff / no crypto\n4. mods are @mods, ping them if something's off\n5. have fun, drink water\n\npick your roles in #bot-spam with `/roles`").chan("3107").chan("3106").role("mods").ago(40 * DAY).pinned(),
++            m("juno", "").notice(NoticeKind::Pinned(None), "pinned a message to this channel.").ago(40 * DAY - 1),
++            m("moth", "").notice(NoticeKind::Joined, "hopped into the server.").ago(39 * DAY),
++        ],
++        (HANGOUT, "3101") => vec![
++            m("juno", "@everyone movie night is back!! friday 9pm in Lounge. vote on the movie in #general 🎬").everyone().chan("3102").ago(5 * DAY).react(&[("🎬", 14, true), ("🍿", 9, false), (":partyblob:", 6, false)]),
++            m("juno", "we hit **level 1** thanks to the boosts 💜 custom emoji slots unlocked, send suggestions").ago(2 * DAY).react(&[(":blobheart:", 11, true), ("💜", 8, false)]),
++            m("lux", "").notice(NoticeKind::Joined, "just boosted the server! the hangout 🌙 has achieved **Level 1!**").ago(2 * DAY - 3),
++            m("priya", "reminder: lake trip sign-ups close **sunday**. details in the thread under #general").chan("3102").ago(100).edited(),
++        ],
++        (HANGOUT, "3102") => {
++            let now = now_s();
++            vec![
++                // 0 - two days ago
++                m("marcus", "who left the lounge mic open last night lmao i heard someone eating cereal at 3am").ago(2 * DAY + 300),
++                m("rory", "not me"),
++                m("rory", "ok it was me"),
++                m("kai", "the CRUNCH 💀").react(&[("💀", 6, false), (":kekw:", 4, true)]),
++                m("juno", "rory you have to sleep at some point"),
++                // 5
++                m("rory", "sleep is a social construct").react(&[(":based:", 3, false)]),
++                m("priya", "ok real question, are we actually doing the lake thing or is this another group chat plan that dies").step(14),
++                m("dani", "IM DRIVING. it's happening").reply(6),
++                m("bob", "I can bring the speaker"),
++                m("juno", "bob you said that last time and brought a bluetooth speaker with 4% battery").reply(8).react(&[("😭", 7, false)]),
++                // 10
++                m("bob", "it was 6%"),
++                m("priya", "making a thread so this doesn't get buried").thread("3110", "Lake trip 🏕️", 14),
++                m("priya", "").notice(NoticeKind::ThreadStarted, "started a thread: **Lake trip 🏕️**. See all threads.").thread("3110", "Lake trip 🏕️", 14),
++                // 13 - yesterday
++                m("sofia", "made a playlist for the drive, add stuff 🎧 https://open.spotify.com/playlist/fixture123").ago(DAY + 200).embed(
++                    Embed {
++                        author: "sofi.wav".into(),
++                        ..embed("Spotify", "lake drive 🚗🌲", "https://open.spotify.com/playlist/fixture123", "Playlist · 47 songs · 2 hr 51 min", Some(0x1db954))
++                    },
++                    Some("embeds/music.jpg"),
++                    true,
++                ),
++                m("kai", "adding 40 minutes of frog sounds").reply(13).react(&[("🐸", 5, false)]),
++                // 15
++                m("sofia", "kai i will remove you from the car"),
++                m("mei", "omg wait i'm off work that weekend!! can i come").step(25),
++                m("priya", "YES").reply(16),
++                m("lux", "✨ if mei is going i'm going ✨"),
++                m("marcus", "how many cars do we have"),
++                // 20
++                m("dani", "mine (4 seats + cooler) and theo said maybe his"),
++                m("theo", "my car is making a noise. a bad one"),
++                m("theo", "like a *clunk* but sad"),
++                m("dani", "a sad clunk is fine. happy clunks are the dangerous ones"),
++                m("oskar", "that's not how cars work").react(&[("🤓", 4, false)]),
++                // 25
++                m("juno", "anyway here's what i drew on my lunch break").step(40).file(F::Image("attachments/drawing-final.png")).react(&[("😍", 9, true), (":catjam:", 5, false), ("🔥", 4, false)]),
++                m("priya", "JUNO???? this is so good"),
++                m("rory", "put it in sketchbook club before nadia steals you"),
++                m("minato", "すごい！the colours 🤩").reply(25),
++                m("juno", "ty ty 🥹 the moon took me forever"),
++                // 30
++                m("marcus", "poll for friday, vote or i pick").step(30).poll(poll("movie night pick?", &[("🏚️", "the lake house", 7, true), ("🦖", "jurassic park", 5, false), ("👻", "something scary", 3, false), ("🎤", "karaoke instead", 2, false)], 30, now)),
++                m("bob", "karaoke instead").reply(30),
++                m("sofia", "bob you can't sing").reply(31),
++                m("bob", "That's the point"),
++                // 34 - today
++                m("lena", "good morning!! biscuit says hi").ago(310).file(F::Image("attachments/square-photo.jpg")).react(&[("🐕", 8, false), ("🥺", 6, true)]),
++                // 35
++                m("dani", "morning from a gas station in the middle of nowhere").step(20).file(F::Image("attachments/wide-panorama.jpg")),
++                m("dani", "the sky out here is unreal"),
++                m("kai", "dani where even are you").reply(35),
++                m("dani", "i genuinely don't know. there's a cow").step(3),
++                m("ari", "cool"),
++                // 40
++                m("gregory", "k"),
++                m("barty", "Good morning all. I have read the entire scrollback. I have questions about the clunk.").step(30).react(&[("😂", 11, false)]),
++                m("theo", "barty please").reply(41),
++                m("yasmin", "صباح الخير 🌞 morning everyone"),
++                m("me", "ok i'm finally awake. did i miss the lake plan or is it still happening").step(15),
++                // 45
++                m("priya", "@Wren it's happening, sign up in the thread before sunday!! we need a headcount for food").at("me").reply(44),
++                m("me", "on it 🫡"),
++                m("marcus", "wren are you bringing the camp stove or nah").at("me"),
++                m("me", "yes but i don't trust it. it hissed at me last time"),
++                m("bob", "Did you see the trip notes?"),
++                // 50 - the new messages from here
++                m("juno", "ok i finished the packing list, look it over").file(F::File("packing-list.pdf", 182_334)),
++                m("priya", "this is so organised i could cry").reply(50),
++                m("rory", "you forgot \"coffee\" and \"more coffee\""),
++                m("juno", "it says coffee THREE times rory").edited(),
++                m("lux", "@Wren don't forget the marshmallows this time pls 🥺").at("me").react(&[("🥺", 3, false)]),
++                // 55
++                m("kai", "check out this clip from last night lol").file(F::Video("attachments/clip-poster.jpg", "clutch-1v4.mp4")),
++                m("marcus", "THE 1V4????").reply(55).react(&[(":pog:", 12, true), ("🔥", 7, false), ("😱", 4, false), ("👏", 3, false), ("🐐", 3, false), (":zoomies:", 2, false), ("💯", 2, false), ("🤯", 2, false), ("🫡", 1, false), ("😤", 1, false), ("🎯", 1, false), ("👀", 1, false)]),
++                m("sofia", "").voice(14_000),
++                m("bob", "Great"),
++            ]
++        }
++        (HANGOUT, "3110") => vec![
++            m("priya", "ok!! lake trip planning. dates: the 28th-30th. cabin is booked 🏕️").ago(DAY + 180).pinned(),
++            m("dani", "i can fit 4 + the cooler"),
++            m("bob", "I'm in"),
++            m("juno", "in! i'll make a packing list"),
++            m("marcus", "in, bringing the grill"),
++            m("me", "in!! bringing the stove (it hisses)"),
++            m("priya", "cost per person is about 45 for the cabin, i'll send a payment link later"),
++            m("theo", "is there wifi").step(60),
++            m("priya", "theo it's a LAKE").reply(7),
++            m("theo", "so that's a no").react(&[("😭", 4, false)]),
++            m("dani", "the road's gravel for the last bit so maybe don't bring the sad clunk car"),
++            m("theo", "rude but fair"),
++            m("mei", "can i bring a friend from work? she's very nice").step(200),
++            m("priya", "of course!! just add her to the list"),
++            m("dani", "i can fit 4 + the cooler"),
++        ],
++        (HANGOUT, "3103") => vec![
++            m("rory", "me at 3am").ago(DAY + 40).file(F::Image("attachments/meme.png")).react(&[("😭", 12, true), (":kekw:", 8, false)]),
++            m("kai", "this is literally you").reply(0),
++            m("lux", "✨ relatable ✨"),
++            m("marcus", "https://tenor.com/view/horse-running").file(F::Gif("attachments/dance.gif")).step(120),
++            m("bob", "lol"),
++            m("gregory", "😐"),
++            m("minato", "the horse is so committed").ago(30),
++            m("rory", "|| the horse is me ||").spoiler(),
++            m("juno", "rory are you ok"),
++            m("lux", "").file(F::Sticker("stickers/sticker-wave.png")),
++            // yplug: a sticker with an address, a zip and a text file with addresses (their bytes come from a scenario's discord_answers)
++            m("lux", "sticker for the road").step(2).file(F::StickerAt("stickers/sticker-gg.png", "1600000000000000042")),
++            m("theo", "repro and my notes, zip + text").step(2).file(F::Doc("repro.zip", 1_104, "https://cdn.discordapp.com/attachments/3103/1700000000000000001/repro.zip")).file(F::Doc("notes.txt", 88, "https://cdn.discordapp.com/attachments/3103/1700000000000000002/notes.txt")),
++            m("kai", "two logs from last night").step(2).file(F::Doc("server.log", 61, "https://cdn.discordapp.com/attachments/3103/1700000000000000003/server.log")).file(F::Doc("config.json", 38, "https://cdn.discordapp.com/attachments/3103/1700000000000000004/config.json")),
++        ],
++        (HANGOUT, "3104") => vec![
++            m("mei", "latte art attempt #47").ago(3 * DAY).file(F::Image("attachments/square-photo.jpg")).react(&[("☕", 6, false), ("😍", 4, true)]),
++            m("lena", "it's a heart!! i see it"),
++            m("mei", "it was supposed to be a swan 🥲").reply(1),
++            m("priya", "made pasta from scratch tonight").ago(DAY).file(F::Image("attachments/tall-photo.jpg")).file(F::Image("attachments/vinyl.jpg")),
++            m("marcus", "why is there a vinyl in the second picture").reply(3),
++            m("priya", "wrong photo. leaving it"),
++        ],
++        (HANGOUT, "3105") => vec![
++            m("sofia", "new the late bloomers single is out!!! https://example.com/music/late-bloomers").ago(DAY).embed(
++                Embed {
++                    author: "the late bloomers".into(),
++                    ..embed("Bandcamp", "Late Night Bus", "https://example.com/music/late-bloomers", "From the album *Porch Light Sessions*. Recorded in a garage, mixed in a bedroom.", Some(0x629aa9))
++                },
++                Some("embeds/music.jpg"),
++                false,
++            ),
++            m("bob", "I play bass on this"),
++            m("marcus", "we both play bass on this. it's a two bass band"),
++            m("sofia", "and that's why it slaps").react(&[("🎸", 5, true)]),
++            m("kai", "listening rn"),
++            m("priya", "the bridge 😭"),
++            m("rory", "on repeat"),
++            m("dani", "added to the drive playlist"),
++            m("mei", "playing it at the café tomorrow"),
++            m("lux", "✨ certified bop ✨"),
++            m("juno", "the cover art is mine btw 👀"),
++            m("theo", "the audio quality is very good for a garage"),
++            m("barty", "Splendid. Reminds me of Madness, circa 1981."),
++            m("oskar", "solid"),
++            m("lena", "biscuit danced"),
++        ],
++        (HANGOUT, "3106") => vec![
++            m("me", "").used("me", "roles").ago(3 * DAY).card(Card {
++                framed: true,
++                color: Some(0x5865f2),
++                rows: vec![
++                    text_row("### Pick your roles\nTap to add or remove. You can change these any time."),
++                    CardRow::Buttons(vec![
++                        button("🎸 bass enjoyers", ButtonStyle::Secondary, None),
++                        button("🦉 night owls", ButtonStyle::Secondary, None),
++                        button("🎮 gamers", ButtonStyle::Secondary, None),
++                    ]),
++                    CardRow::Select {
++                        text: "Choose your pronouns".into(),
++                        disabled: false,
++                        kind: 3,
++                        custom_id: "pronouns".into(),
++                        options: vec![
++                            CardOption { label: "she/her".into(), value: "she".into(), description: None, default: false, emoji: None },
++                            CardOption { label: "he/him".into(), value: "he".into(), description: None, default: false, emoji: None },
++                            CardOption { label: "they/them".into(), value: "they".into(), description: None, default: true, emoji: None },
++                        ],
++                        defaults: vec!["they".into()],
++                        channel_types: vec![],
++                        min_values: 0,
++                        max_values: 3,
++                    },
++                ],
++            }),
++            m("moth", "Added **night owls** to Wren. 🦉").step(1),
++            m("kai", "/8ball will dani find the lake").step(300),
++            m("moth", "🎱 *Signs point to yes.* (eventually)").used("kai", "8ball").step(0),
++        ],
++        (HANGOUT, "3107") => vec![
++            m("kai", "ok the finale. ||they were brothers the whole time|| ??????").ago(DAY).spoiler(),
++            m("juno", "KAI THIS IS THE SPOILER CHANNEL BUT STILL").reply(0),
++            m("kai", "that's why i used the bars!!"),
++            m("rory", "no context").file(F::Spoiler("attachments/hike-sunset.jpg")),
++        ],
++        (HANGOUT, "3108") => vec![],
++        (HANGOUT, "3120") | (HANGOUT, "3121") | (HANGOUT, "3122") => vec![],
++        (RAIDERS, "3200") => vec![
++            m("shadow", "## 📜 SERVER RULES\n**1.** Respect everyone. No slurs, no harassment.\n**2.** No cheating, no selling accounts.\n**3.** Keep NSFW in age-restricted channels.\n**4.** No self promo outside #clips.\n**5.** Officers have final say.\n\nBreaking rules = warn → mute → ban. Pebble logs everything.").chan("3204").ago(60 * DAY).pinned(),
++        ],
++        (RAIDERS, "3201") => vec![
++            m("shadow", "@everyone RAID NIGHT TONIGHT 8PM EST ⚔️ Obsidian Keep. Sign up in #lfg. Officers lead Squad 1 and 2.").everyone().chan("3205").ago(DAY).react(&[("⚔️", 31, true), ("🔥", 19, false), (":pog:", 12, false)]),
++            m("shadow", "Congrats to @Raiders for clearing the Keep on hard mode 🏆 first in the region!!").role("Raiders").ago(300).react(&[("🏆", 44, false), ("🎉", 28, true), (":partyblob:", 15, false)]),
++        ],
++        (RAIDERS, "3202") => vec![
++            m("pebble", "").ago(2 * DAY).embed(
++                Embed {
++                    fields: vec![
++                        EmbedField { name: "Balance".into(), value: "• Vandal recoil −5%\n• Sheriff damage at range −10".into(), inline: true },
++                        EmbedField { name: "Maps".into(), value: "• Ascent: B main widened\n• New map in rotation".into(), inline: true },
++                        EmbedField { name: "Bugs".into(), value: "Fixed the thing where you could stand inside the crate".into(), inline: false },
++                    ],
++                    footer: "Pebble · patch tracker".into(),
++                    ..embed("", "Patch 9.04 notes", "https://example.com/patch/9-04", "The big one. Full notes at the link.", Some(0xe74c3c))
++                },
++                Some("embeds/video-thumb.jpg"),
++                true,
++            ),
++        ],
++        (RAIDERS, "3203") => {
++            let mut talk = vec![
++                m("frost", "anyone else's game crashing on launch after the patch").ago(DAY + 500),
++                m("Tyler", "verify files fixed it for me"),
++                m("rin", "yeah verify files, it's the shader cache"),
++                m("shadow", "Raid in 2 hours. If you signed up and can't make it, SAY SO").everyone().step(120),
++                m("lux", "✨ ready ✨"),
++                m("kai", "ready, ping me if squad 2 needs a healer"),
++                m("rory", "i'll be late, 15 min"),
++                m("marcus", "here"),
++            ];
++            let crowd_lines = [
++                "GG that was insane", "who was on the sniper, that was clean", "my ping was 200 the whole raid 😭",
++                "next week hard mode again?", "lmao the boss glitched into the wall", "first time raiding with you guys, was fun",
++                "can someone send the clip of the final push", "i died to fall damage. twice.", "@Officers can we do an EU friendly time",
++                "pebble skip", "who's still on", "brb food", "o7", "the lag at phase 3 was criminal",
++                "how do i get the raider role", "read #rules", "gg go next", "anyone duo?",
++            ];
++            for (index, line) in crowd_lines.iter().enumerate() {
++                let mut msg = m("crowd", line).step(2);
++                msg.who = "crowd";
++                if index == 0 {
++                    msg = msg.ago(180);
++                }
++                if line.contains("@Officers") {
++                    msg = msg.role("Officers");
++                }
++                if line.contains("#rules") {
++                    msg = msg.chan("3200");
++                }
++                talk.push(msg);
++            }
++            talk.extend([
++                m("kai", "clip incoming").file(F::Image("attachments/screenshot-game.png")).react(&[(":pog:", 21, false), ("🔥", 13, true)]),
++                m("shadow", "THAT'S MY GUILD 🗣️🗣️").reply(26),
++                m("gregory", "gg").react(&[("🫡", 4, false)]),
++                m("gregory", "").file(F::Sticker("stickers/sticker-gg.png")),
++                m("crowd", "selling cheap accounts dm me").blocked(),
++                m("minato", "最高でした！gg all"),
++                m("me", "gg everyone, that was so fun 🫶"),
++                m("rin", "@Wren you carried squad 2 ngl").at("me").reply(32),
++            ]);
++            talk
++        }
++        (RAIDERS, "3204") => vec![
++            m("kai", "1v4 clutch on ascent 😤").ago(DAY).file(F::Video("attachments/clip-poster.jpg", "ascent-clutch.mp4")).react(&[("🔥", 22, false), (":pog:", 9, true)]),
++            m("lux", "my best play ever (i'm the one who dies first)").ago(400).file(F::Image("attachments/screenshot-game.png")),
++            m("rin", "tall screenshot from my phone lol").ago(60).file(F::Image("attachments/extreme-tall.png")),
++        ],
++        (RAIDERS, "3205") => vec![
++            m("Nova", "LF2 for ranked, gold 2+, mic pls").ago(90),
++            m("dani", "@Nova i'm down, gold 3").reply(0),
++            m("crowd", "anyone for unrated? chill vibes only").step(10),
++            m("marcus", "squad 2 needs one more for raid, dm me"),
++        ],
++        (RAIDERS, "3206") => vec![
++            m("crowd", "this channel is age restricted for a reason lmao").ago(500),
++            m("rory", "the reason is shadow's jokes"),
++        ],
++        (SKETCH, "3300") => vec![
++            m("nadia", "**Welcome to Sketchbook Club ✏️**\n• share in #showcase (finished) or #wip (in progress)\n• critique goes in #critique, be kind and specific\n• credit references\n• no AI art, please. we draw here 🤍").chan("3301").chan("3302").chan("3303").ago(90 * DAY).pinned(),
++        ],
++        (SKETCH, "3301") => vec![
++            m("juno", "finished the moon piece!! 🌙").ago(DAY).file(F::Image("attachments/drawing-final.png")).react(&[("😍", 18, true), ("🌙", 9, false), (":blobheart:", 7, false)]),
++            m("nadia", "the layering!!! featuring this in the newsletter").reply(0),
++            m("pixel", "tiny house, 64x64, 8 colours").ago(600).file(F::Image("attachments/pixel-art.png")).file(F::Image("attachments/tiny.png")),
++            m("minato", "夜の街 / night city study").ago(300).file(F::Image("attachments/night-city.jpg")),
++            m("yasmin", "a study from a photo i took on a hike").ago(200).file(F::Image("attachments/hike-sunset.jpg")).file(F::Image("attachments/tall-photo.jpg")).file(F::Image("attachments/square-photo.jpg")),
++            m("priya", "these colours 😭").reply(4),
++            m("lena", "sketchbook dump from the week").ago(30).file(F::Image("attachments/drawing-wip.png")).file(F::Image("attachments/cassette.jpg")).file(F::Image("attachments/vinyl.jpg")).file(F::Image("attachments/wide-panorama.jpg")),
++            m("nadia", "everyone's on fire this week 🔥"),
++            m("mei", "drew latte art and then drew the latte art").file(F::Image("attachments/square-photo.jpg")),
++        ],
++        (SKETCH, "3302") => vec![
++            m("juno", "hands are my nemesis. thread for hand studies, join me").ago(DAY).thread("3310", "hands study 🖐️", 9),
++            m("minato", "lineart wip, still need to clean up").ago(80).file(F::Image("attachments/drawing-wip.png")),
++            m("nadia", "@Wren didn't you say you'd post your pixel stuff here 👀").at("me").ago(20),
++        ],
++        (SKETCH, "3310") => vec![
++            m("juno", "20 hands in 20 minutes, go").ago(DAY - 10),
++            m("nadia", "the thumb is the whole secret honestly"),
++            m("pixel", "my hands look like bananas"),
++            m("juno", "banana hands are a valid style").reply(2),
++        ],
++        (SKETCH, "3304") => vec![
++            m("nadia", "free brushes I actually use: https://example.com/brushes\nreference library for poses: https://example.com/poses").ago(20 * DAY).pinned().embed(embed("example.com", "Free brush pack - 40 pencil & ink brushes", "https://example.com/brushes", "Made for Krita and Procreate. CC0, go wild.", Some(0xff9f43)), None, false),
++        ],
++        (LANTERN, "3400") => vec![
++            m("tomasz", "## 🏮 Lantern 0.9.0 is out\n**Highlights**\n- 2× faster cold start\n- new plugin API (`lantern::plugin`)\n- Windows: no more console flash\n\nThanks to @Wren, @Theo and 14 other contributors 💛\nhttps://example.com/lantern/releases/0.9.0").at("me").at("theo").ago(3 * DAY).react(&[("🎉", 33, true), (":shipit:", 12, false), ("🏮", 9, false)]).embed(embed("GitHub", "Release 0.9.0 · lanternkit/lantern", "https://example.com/lantern/releases/0.9.0", "2× faster cold start, new plugin API, and Windows fixes.", Some(0x24292f)), Some("embeds/repo.png"), false),
++        ],
++        (LANTERN, "3401") => vec![
++            m("theo", "anyone else seeing `test_resize_tiny` fail on windows CI? passes locally").ago(DAY + 200).thread("3410", "flaky windows test", 22),
++            m("tomasz", "yeah, made a thread"),
++            m("barty", "I have a patch for the docs typo in CONTRIBUTING.md. Also two more typos. Also I may have introduced one.").step(90),
++            m("oskar", "lol thanks barty").reply(2),
++            m("me", "pushed the theme loader refactor, would love eyes on it").ago(240),
++            m("tomasz", "looking now. one thing:").reply(4),
++            m("tomasz", "```rust\nfn load(path: &Path) -> Result<Theme, Error> {\n    let text = std::fs::read_to_string(path)?;\n    // this clones the whole map every frame\n    let theme: Theme = serde_json::from_str(&text)?;\n    Ok(theme.clone())\n}\n```\nthe `.clone()` at the end isn't needed, just return `theme`").edited(),
++            m("me", "oh oops, good catch. fixed"),
++            m("lanternci", "").used("me", "ci status").card(Card {
++                framed: true,
++                color: Some(0x2ecc71),
++                rows: vec![
++                    text_row("### ✅ CI passed · `theme-loader`\n**12/12** jobs · 4m 31s\n`linux` ✅ `macos` ✅ `windows` ✅"),
++                    CardRow::Separator { divider: true, large: false },
++                    CardRow::Buttons(vec![
++                        button("View run", ButtonStyle::Link, Some("https://example.com/lantern/actions/1")),
++                        button("Re-run", ButtonStyle::Secondary, None),
++                        button("Cancel", ButtonStyle::Danger, None),
++                    ]),
++                ],
++            }),
++            m("tomasz", "LGTM :lgtm: merging").react(&[(":shipit:", 4, true), ("🎉", 3, false)]),
++            m("yasmin", "question about the plugin API, is `on_message` called before or after the filters?"),
++            m("oskar", "after. docs/plugins.md has the order").reply(10),
++            m("tomasz", "@Wren could you take a look at #help? there's a NixOS one i think you know").at("me").chan("3403"),
++            m("moth", "📌 Weekly reminder: triage meeting Thursday 17:00 UTC in the pairing channel.").chan("3420"),
++        ],
++        (LANTERN, "3410") => vec![
++            m("theo", "log attached").ago(DAY + 190).file(F::File("ci-windows.log", 88_211)),
++            m("tomasz", "ok it's the temp dir cleanup racing"),
++            m("theo", "classic"),
++        ],
++        (LANTERN, "3402") => (0..12)
++            .map(|index| {
++                let (title, who) = [
++                    ("feat: theme loader refactor (#412)", "me"),
++                    ("fix: windows console flash (#409)", "oskar"),
++                    ("docs: typo in CONTRIBUTING (#411)", "barty"),
++                    ("chore: bump deps", "tomasz"),
++                ][index % 4];
++                m("lanternci", "").ago(600 - index as u64 * 40).embed(
++                    Embed {
++                        author: person(who).user.into(),
++                        footer: "lanternkit/lantern".into(),
++                        ..embed("", &format!("[lanternkit/lantern] Pull request merged: {title}"), "https://example.com/lantern/pull/1", "", Some(0x6f42c1))
++                    },
++                    None,
++                    false,
++                )
++            })
++            .collect(),
++        (LANTERN, "3404") => vec![
++            m("oskar", "new keyboard build, lubed every switch by hand. 4 hours.").ago(DAY).file(F::Image("attachments/square-photo.jpg")),
++            m("tomasz", "and it sounds like?"),
++            m("oskar", "thock").react(&[("⌨️", 5, false)]),
++            m("me", "forwarding this from the hangout, it's too good").forwarded().file(F::Image("attachments/meme.png")).ago(60),
++        ],
++        (STUDY, "3500") => vec![
++            m("femi", "ok exam is thursday. who's actually started chapter 7").ago(2 * DAY),
++            m("clara", "define started"),
++            m("me", "i opened the pdf. that counts"),
++            m("femi", "study room at 7 tonight? i'll do the mechanisms, someone do the problem set").ago(DAY),
++            m("clara", "i'll take problems 1-10"),
++            m("me", "11-20 then"),
++            m("femi", "my notes from today").ago(200).file(F::Image("attachments/screenshot-code.png")).file(F::File("ch7-notes.pdf", 1_480_222)),
++            m("clara", "@Wren you said you'd explain SN1 vs SN2 again 😭").at("me").ago(30),
++            m("femi", "also quiz answers are up, i got 14/20 💀"),
++            m("clara", "same energy"),
++        ],
++        (STUDY, "3501") => vec![
++            m("clara", "is 7b asking for the major or minor product").ago(DAY + 60),
++            m("me", "major. the minor one is a trap"),
++            m("femi", "everything in this class is a trap"),
++        ],
++        _ => vec![],
++    }
++}
++
++fn dm_conversation(id: &str) -> Vec<M> {
++    match id {
++        // Bob, as the old fixture had him.
++        "1600000000000000120" => vec![
++            m("bob", "Did you see the trip notes?").ago(180),
++            m("me", "Yes, bringing snacks").step(1),
++            m("bob", "Great").step(1),
++            m("bob", "See you at nine").step(1),
++        ],
++        "1600000000000000121" => vec![
++            m("juno", "wren i need your opinion on something").ago(2 * DAY),
++            m("me", "go"),
++            m("juno", "is this too much purple").file(F::Image("attachments/drawing-final.png")),
++            m("me", "there is no such thing as too much purple"),
++            m("juno", "correct answer").react(&[("💜", 1, true)]),
++            m("juno", "also are you coming to movie night friday").ago(60),
++            m("juno", "and can you bring your projector"),
++            m("juno", "pls 🥺"),
++        ],
++        "1600000000000000122" => vec![
++            m("priya", "ok so for the weekend: farmers market saturday morning?").ago(3 * DAY),
++            m("bob", "I'm in"),
++            m("me", "yes!! i need more basil"),
++            m("priya", "you killed the last basil").reply(2),
++            m("me", "it was a tragic accident"),
++            m("bob", "See you at nine").ago(DAY),
++        ],
++        "1600000000000000123" => vec![
++            m("shadow", "5 stack tonight?").ago(DAY + 100),
++            m("kai", "can't, studying"),
++            m("rin", "kai has never studied a day in their life").reply(1),
++            m("kai", "rude and correct"),
++            m("marcus", "i'm in after 9"),
++            m("me", "same"),
++            m("shadow", "ok 9:30. don't be late").ago(90),
++            m("rin", "i'll be late"),
++            m("kai", "ok i'm done studying (i read one page)"),
++            m("marcus", "lmaooo"),
++            m("shadow", "who's on comms"),
++            m("rin", "not marcus. he just yells \"HE'S THERE\" with no info").react(&[("💀", 3, true)]),
++        ],
++        "1600000000000000124" => vec![
++            m("marcus", "yo can i borrow your capo").ago(4 * DAY),
++            m("me", "you play bass. why do you need a capo"),
++            m("marcus", "it's for a bit"),
++        ],
++        "1600000000000000125" => vec![
++            m("lux", "✨ omg did you see the new emoji ✨").ago(DAY),
++            m("lux", ":partyblob: :partyblob: :partyblob:"),
++            m("me", ":catjam:"),
++        ],
++        "1600000000000000126" => vec![
++            m("yasmin", "مرحبا! hey, saw your PR on lantern, nice work 👏").ago(5 * DAY),
++            m("me", "thank you!! your plugin docs helped a lot"),
++            m("yasmin", "شكراً 🌙 let me know if anything's unclear"),
++        ],
++        "1600000000000000127" => vec![
++            m("tomasz", "hey, would you be up for co-maintaining the theme module?").ago(DAY),
++            m("me", "wait really?? yes!!"),
++            m("tomasz", "great, I'll add you to the team 🏮"),
++        ],
++        "1600000000000000128" => vec![
++            m("barty", "Dear Wren,\n\nThank you for your kind review of my documentation patch. I have taken the liberty of fixing the three typos you identified, and in doing so I believe I have introduced a fourth, which I leave to you as a small puzzle.\n\nOn an unrelated note, I saw a magnificent kestrel this morning. It hovered for nearly a minute.\n\nWarm regards,\nBartholomew").ago(2 * DAY),
++            m("me", "haha found it, \"recieve\" in line 40 😄"),
++            m("barty", "Splendid. You pass."),
++        ],
++        "1600000000000000129" => vec![
++            m("spam", "🎁 hey bro i'm giving away free nitro for 1 year!! claim here before it expires 👉 https://dlscord-gift.example/claim").ago(300),
++        ],
++        _ => vec![],
++    }
++}
+diff --git a/crates/yapfast-core/src/application/profiles.rs b/crates/yapfast-core/src/application/profiles.rs
+index a78b5ec75..766989185 100644
+--- a/crates/yapfast-core/src/application/profiles.rs
++++ b/crates/yapfast-core/src/application/profiles.rs
+@@ -227,6 +227,9 @@ impl Application {
+             note: None,
+             ..Default::default()
+         }));
++        if self.state.preview && super::preview_rich::enabled() {
++            self.fill_rich_profile(&room);
++        }
+         if fetch {
+             vec![Effect::Backend(Command::Discord(DiscordCommand::Profile {
+                 room,
+diff --git a/crates/yapfast-core/src/application/rooms.rs b/crates/yapfast-core/src/application/rooms.rs
+index 650f294ab..b2ae3cee2 100644
+--- a/crates/yapfast-core/src/application/rooms.rs
++++ b/crates/yapfast-core/src/application/rooms.rs
+@@ -1111,6 +1111,9 @@ impl Application {
+             if !voice_room {
+                 self.state.messages = Arc::new(self.samples.get(&id).cloned().unwrap_or_default());
+                 self.state.members = Some(Ok(Arc::new(preview_members(&id))));
++                if super::preview_rich::enabled() {
++                    effects.extend(self.show_rich_room(&id));
++                }
+             }
+         } else if voice_room {
+             effects.push(Effect::Backend(Command::CloseRoom));
+diff --git a/crates/yapfast-core/src/application/session.rs b/crates/yapfast-core/src/application/session.rs
+index 169075637..d035ddcd9 100644
+--- a/crates/yapfast-core/src/application/session.rs
++++ b/crates/yapfast-core/src/application/session.rs
+@@ -61,6 +61,10 @@ impl Application {
+ 
+     /// Call when the backend could not accept an effect's command.
+     pub fn backend_failed(&mut self, command: &Command) {
++        if self.state.preview && super::preview_rich::enabled() {
++            self.rich_backend(command);
++            return;
++        }
+         match command {
+             // A missing picture leaves an initial; it says nothing new.
+             Command::Discord(DiscordCommand::Pictures(_) | DiscordCommand::CancelPictures(_)) => {
+diff --git a/crates/yapfast-core/src/application/threads.rs b/crates/yapfast-core/src/application/threads.rs
+index 40c72df2c..531aed303 100644
+--- a/crates/yapfast-core/src/application/threads.rs
++++ b/crates/yapfast-core/src/application/threads.rs
+@@ -735,6 +735,11 @@ impl Application {
+     /// The threads of a channel, by room id, that the server's snapshot
+     /// knows and this account may see.
+     fn known_threads(&self, room: &str) -> Vec<ListedThread> {
++        if self.state.preview
++            && let Some(threads) = super::preview_rich::threads_of(room)
++        {
++            return threads;
++        }
+         #[cfg(feature = "discord")]
+         if let Some((server, Some(channel), _)) = self.discord_place(room)
+             && let Some(snapshot) = &self.discord
+diff --git a/crates/yapfast-core/src/plugins/state.rs b/crates/yapfast-core/src/plugins/state.rs
+index e2d8df9d8..956a567c5 100644
+--- a/crates/yapfast-core/src/plugins/state.rs
++++ b/crates/yapfast-core/src/plugins/state.rs
+@@ -26,6 +26,15 @@ use crate::plugins::bridge;
+ pub use crate::plugins::bridge::messages::{AppCall, MadeFile, Notice, PreSend};
+ use crate::plugins::settings;
+ 
++/// yplug (LOCAL ONLY, devtools): a stub network for the sandbox, set before the
++/// plugin system opens. Never in a real build's path: nothing sets it there.
++#[allow(clippy::type_complexity, reason = "yplug's local hook")]
++pub static YPLUG_NET: std::sync::OnceLock<(
++    Arc<dyn crate::plugins::network::Transport>,
++    Arc<dyn crate::plugins::network::Resolver>,
++)> = std::sync::OnceLock::new();
++
++
+ /// Everything the application knows about plugins.
+ pub struct PluginState {
+     /// The bridge's half: the registry, the helper and its mailboxes.
+@@ -185,10 +194,16 @@ impl PluginState {
+         let gate = Arc::new(
+             crate::plugins::network::NetworkGate::new(
+                 Arc::clone(&grants),
+-                Arc::new(crate::plugins::transport::PinnedTransport),
++                YPLUG_NET.get().map_or_else(
++                    || Arc::new(crate::plugins::transport::PinnedTransport) as Arc<dyn crate::plugins::network::Transport>,
++                    |(transport, _)| Arc::clone(transport),
++                ),
+                 data_dir.join("plugins-http"),
+             )
+-            .with_resolver(Arc::new(crate::plugins::network::SystemResolver)),
++            .with_resolver(YPLUG_NET.get().map_or_else(
++                || Arc::new(crate::plugins::network::SystemResolver) as Arc<dyn crate::plugins::network::Resolver>,
++                |(_, resolver)| Arc::clone(resolver),
++            )),
+         );
+         bridge.install_network(gate);
+         // `media.get` reads the picture store and nothing else, so a build with
+diff --git a/crates/yapfast-iced/src/client.rs b/crates/yapfast-iced/src/client.rs
+index 58d47b7cb..e0c0062fc 100644
+--- a/crates/yapfast-iced/src/client.rs
++++ b/crates/yapfast-iced/src/client.rs
+@@ -67,6 +67,11 @@ pub struct Client {
+     /// What the core sent its backend, for the tests to read.
+     #[cfg(test)]
+     pub sent: Vec<yapfast_core::chat::Command>,
++    /// yplug (LOCAL ONLY): backend commands are recorded, never failed.
++    #[cfg(test)]
++    pub yplug_sink: bool,
++    #[cfg(test)]
++    pub yplug_overlay_told: u64,
+ }
+ 
+ impl Client {
+@@ -97,6 +102,10 @@ impl Client {
+             share_typing: true,
+             #[cfg(test)]
+             sent: Vec::new(),
++            #[cfg(test)]
++            yplug_sink: false,
++            #[cfg(test)]
++            yplug_overlay_told: 0,
+         }
+     }
+ 
+@@ -254,6 +263,16 @@ impl Client {
+                 Effect::Backend(command) => {
+                     #[cfg(test)]
+                     self.sent.push(command.clone());
++                    // yplug (LOCAL ONLY): the recorder is the backend; the
++                    // rich fixture still answers what it can (pictures).
++                    #[cfg(test)]
++                    if self.yplug_sink {
++                        let was = self.app.state.preview;
++                        self.app.state.preview = true;
++                        self.app.backend_failed(&command);
++                        self.app.state.preview = was;
++                        continue;
++                    }
+                     let result = match &self.backend {
+                         Some(backend) => backend.send(command),
+                         None => Err(command),
+@@ -312,6 +331,9 @@ impl Client {
+             Plugin::Status { .. } | Plugin::Page => self.plugin_outbox.page = true,
+             // Drawn from `AppState::plugin_consent`, `plugin_slots` and the
+             // profile and code-block tables, which the view reads each time.
++            // yplug (LOCAL ONLY): how often the window was told the overlays moved.
++            #[cfg(test)]
++            Plugin::Overlay => self.yplug_overlay_told += 1,
+             Plugin::Consent(_)
+             | Plugin::Slots
+             | Plugin::Identity
+diff --git a/crates/yapfast-iced/src/lib.rs b/crates/yapfast-iced/src/lib.rs
+index 0e4d0fd43..1565a8fc7 100644
+--- a/crates/yapfast-iced/src/lib.rs
++++ b/crates/yapfast-iced/src/lib.rs
+@@ -297,6 +297,10 @@ pub fn run(
+         .ok();
+     // It starts on the preview, a saved session, or the sign-in screen.
+     let restore = !options.preview && yapfast_core::chat::can_restore(&root);
++    // LOCAL TEST FIXTURE: the rich preview data, unless asked for the stock sample.
++    if std::env::var("YAPFAST_PREVIEW").as_deref() != Ok("plain") {
++        yapfast_core::application::preview_rich::enable();
++    }
+     let mut client = Client::new(runtime, root);
+     if options.preview {
+         client.dispatch(Action::Preview);
+diff --git a/crates/yapfast-iced/src/sidebar/rows.rs b/crates/yapfast-iced/src/sidebar/rows.rs
+index 6bb141e0d..1274a061a 100644
+--- a/crates/yapfast-iced/src/sidebar/rows.rs
++++ b/crates/yapfast-iced/src/sidebar/rows.rs
+@@ -342,7 +342,8 @@ pub fn sidebar_in(
+     }
+     let mut rows = Vec::new();
+     if direct {
+-        if state.discord_linked && !state.preview {
++        // LOCAL TEST FIXTURE: the rich preview has friends.
++        if (state.discord_linked && !state.preview) || (state.preview && yapfast_core::application::preview_rich::enabled()) {
+             rows.push(SideRow::Screens {
+                 friends: state.dm_screen == Some(DmScreen::Friends),
+                 requests: state.dm_screen == Some(DmScreen::Requests),
+@@ -355,7 +356,7 @@ pub fn sidebar_in(
+         let sectioned = crate::plugin_slots::sections_rows(state);
+         #[cfg(not(feature = "plugins"))]
+         let sectioned = false;
+-        if !state.preview && !sectioned {
++        if (!state.preview || yapfast_core::application::preview_rich::enabled()) && !sectioned {
+             rows.push(SideRow::DmHeading);
+         }
+         listed.retain(|room| {
+diff --git a/crates/yapfast-iced/src/tests/mod.rs b/crates/yapfast-iced/src/tests/mod.rs
+index 666438e88..5a930787f 100644
+--- a/crates/yapfast-iced/src/tests/mod.rs
++++ b/crates/yapfast-iced/src/tests/mod.rs
+@@ -428,6 +428,8 @@ mod people;
+ mod pickers;
+ #[cfg(feature = "plugins")]
+ mod plugins;
++#[cfg(feature = "plugins")]
++mod yplug;
+ mod polls;
+ mod privacy;
+ mod rows;

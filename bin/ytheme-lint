@@ -1,0 +1,283 @@
+#!/usr/bin/env -S python3 -I
+# ytheme-lint [--list] [--brief] [--rule R,...] [--no-allow] [PATH...]    hard-coded look in plugin UI code
+#   Flags what a theme should decide: colour literals ("#rrggbb", rgb(), Color::from_rgb*, Color::WHITE/BLACK, 0xRRGGBB),
+#   fixed pixel sizes, radii and durations. Prints one line per plugin with counts, so a plugin with 0 hits isn't listed:
+#       oneko: colour 3, size 1, radius 0, time 0, icon 1
+#   Rules: colour (use a tone: ui::toned/badge tone, or theme.accent/text/muted/danger/link...), size and radius (use
+#   the theme's spacing and theme.surface_radius(..)), time (use the theme's motion: quick/popup/hover_in), icon (the
+#   catalogue colour in port.json; counted apart so you can ignore it).
+#   Default path: the current directory. A path = a file, a plugin folder or any folder (.rs .css .json); the lint also
+#   reads the template's rust/src (its vendored rust/pdk is skipped).
+#   Skipped: comments, #[cfg(test)] blocks, tests/ folders, target/, docs/, plugin.wasm, generated harness output.
+#   Allow-list: `// ytheme-ok why` on the line or the comment line above it; `// ytheme-ok-file` anywhere = the file;
+#   `// ytheme-ok-begin` ... `// ytheme-ok-end` = a block. JSON has no comments: use ytheme-allow.txt (in the current directory, or YTHEME_ALLOW=FILE), lines
+#   `PATH-GLOB [RULE,RULE]  # why` (PATH-GLOB matches the path relative to the folder above the plugin folder, or the full path).
+#   --list   every hit as file:line: rule: code     --brief  one short line for the given paths, "" when clean
+#   --rule   only these rules (default colour,size,radius,time; `icon` or `all` adds the catalogue icons)
+#   --no-allow  ignore every allow marker
+# Exit: 0 clean, 1 hits found (yport-check shows them as a note and fails only with YPORT_THEME=fail).
+import fnmatch, json, os, re, subprocess, sys
+
+HOME = os.path.expanduser("~")
+ALLOWFILE = os.environ.get("YTHEME_ALLOW") or ("ytheme-allow.txt" if os.path.isfile("ytheme-allow.txt") else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ytheme-allow.txt"))
+RULES = ["colour", "size", "radius", "time", "icon"]
+SKIPDIRS = {"target", "node_modules", ".git", "docs", "out", "tests", "sheets", ".local", "pdk"}
+
+OK = re.compile(r"ytheme-ok(?![-\w])")
+HEX = re.compile(r"(?<![0-9A-Za-z&<])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6})(?![0-9A-Za-z])")
+HEXSHORT = re.compile(r'"#(?:[0-9a-fA-F]{3,4})"')
+CSSFN = re.compile(r"\b(?:rgba?|hsla?)\(\s*\d")
+COLCALL = re.compile(r"\bColor::(?:from_rgba?8?|WHITE|BLACK|new)\b|\bColor\s*\{\s*r\s*:")
+HEXNUM = re.compile(r"\b0x[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?\b")
+COLWORD = re.compile(r"colou?r|rgb|tint|\bink\b|ground|\bfill\b|swatch", re.I)
+JSONSIZE = re.compile(r'"(?:width|height|size|min_width|max_width|gap|padding|margin|spacing)"\s*:\s*\d')
+JSONRADIUS = re.compile(r'"(?:radius|corner|rounding)"\s*:\s*\d')
+JSONTIME = re.compile(r'"(?:duration|duration_ms|delay|delay_ms|fade_ms|animation_ms)"\s*:\s*\d')  # not interval_ms/timeout_ms: those are timers
+KITSIZE = re.compile(r"\b(?:glyph_sized|icon_tile)\([^;]*?,\s*\d{2,}\s*[,)]")
+HOSTSIZE = re.compile(r"\.(?:padding|spacing|width|height|size|max_width|min_width|max_height)\(\s*(?:Length::Fixed\()?[2-9]\d*(?:\.\d+)?(?:_f32)?\s*\)|Length::Fixed\(\s*[2-9]")
+HOSTRADIUS = re.compile(r"\bradius\s*:\s*[1-9]|\.(?:radius|border_radius|rounded)\(\s*[1-9]|border::rounded\(\s*[1-9]")
+HOSTTIME = re.compile(r"Duration::from_(?:millis|secs|secs_f32|secs_f64)\(")
+CSSSIZE = re.compile(r"\b\d+(?:\.\d+)?px\b")
+CSSTIME = re.compile(r"\b(?:transition|animation)[a-z-]*\s*:[^;]*\b\d+(?:\.\d+)?m?s\b")
+CSSRADIUS = re.compile(r"border-radius\s*:")
+
+
+def strip_rust(text):
+    """-> list of (code, comment) per line; strings kept, comments blanked."""
+    out = []; code = []; comm = []
+    i = 0; n = len(text); state = None; raw_hashes = 0; depth = 0
+    lines_code = []; lines_comm = []
+    while i < n:
+        c = text[i]
+        two = text[i:i+2]
+        if state is None:
+            if two == "//":
+                state = "line"; comm.append(c); i += 1; continue
+            if two == "/*":
+                state = "block"; depth = 1; comm.append("/*"); i += 2; continue
+            if c == '"':
+                state = "str"; code.append(c); i += 1; continue
+            m = re.match(r'b?r(#*)"', text[i:i+12])
+            if m and (i == 0 or not (text[i-1].isalnum() or text[i-1] == "_")):
+                state = "raw"; raw_hashes = len(m.group(1)); code.append(m.group(0)); i += len(m.group(0)); continue
+            if c == "'" and re.match(r"'(?:\\.[^']*|[^\\'])'", text[i:i+12]):
+                m = re.match(r"'(?:\\.[^']*|[^\\'])'", text[i:i+12]); code.append("' '"); i += len(m.group(0)); continue
+            if c == "\n":
+                lines_code.append("".join(code)); lines_comm.append("".join(comm)); code = []; comm = []; i += 1; continue
+            code.append(c); i += 1
+        elif state == "line":
+            if c == "\n":
+                state = None; lines_code.append("".join(code)); lines_comm.append("".join(comm)); code = []; comm = []; i += 1; continue
+            comm.append(c); i += 1
+        elif state == "block":
+            if two == "/*": depth += 1; comm.append("/*"); i += 2; continue
+            if two == "*/":
+                depth -= 1; comm.append("*/"); i += 2
+                if depth == 0: state = None
+                continue
+            if c == "\n":
+                lines_code.append("".join(code)); lines_comm.append("".join(comm)); code = []; comm = []; i += 1; continue
+            comm.append(c); i += 1
+        elif state == "str":
+            if c == "\\": code.append(text[i:i+2].replace("\n", " ")); i += 2; continue
+            if c == '"': state = None; code.append(c); i += 1; continue
+            if c == "\n":
+                lines_code.append("".join(code)); lines_comm.append("".join(comm)); code = ['"']; comm = []; i += 1; continue
+            code.append(c); i += 1
+        elif state == "raw":
+            close = '"' + "#" * raw_hashes
+            if text.startswith(close, i): state = None; code.append(close); i += len(close); continue
+            if c == "\n":
+                lines_code.append("".join(code)); lines_comm.append("".join(comm)); code = ['"']; comm = []; i += 1; continue
+            code.append(c); i += 1
+    lines_code.append("".join(code)); lines_comm.append("".join(comm))
+    return list(zip(lines_code, lines_comm))
+
+
+def test_lines(code_lines):
+    """line numbers (0-based) inside a #[cfg(test)] item."""
+    skip = set(); i = 0; n = len(code_lines)
+    while i < n:
+        if re.search(r"#\[cfg\(\s*test\s*\)\]", code_lines[i]):
+            j = i; depth = 0; seen = False
+            while j < n:
+                for ch in code_lines[j]:
+                    if ch == "{": depth += 1; seen = True
+                    elif ch == "}": depth -= 1
+                skip.add(j)
+                if seen and depth <= 0: break
+                if not seen and code_lines[j].rstrip().endswith(";") and j > i: break
+                j += 1
+            i = j + 1
+        else:
+            i += 1
+    return skip
+
+
+def load_allow():
+    rules = []
+    try:
+        for l in open(ALLOWFILE):
+            l = l.split("#")[0].strip()
+            if not l: continue
+            parts = l.split()
+            rules.append((parts[0], set(parts[1].split(",")) if len(parts) > 1 else set(RULES)))
+    except OSError:
+        pass
+    return rules
+
+
+def allowed_by_file(path, rule, allow):
+    for glob, rs in allow:
+        if rule in rs and (fnmatch.fnmatch(path, glob) or fnmatch.fnmatch(path, "*/" + glob) or fnmatch.fnmatch(path, glob + "/*")):
+            return True
+    return False
+
+
+def lint_rust(path, text, host, use_allow):
+    hits = []
+    pairs = strip_rust(text)
+    code = [p[0] for p in pairs]; comm = [p[1] for p in pairs]
+    if use_allow and any("ytheme-ok-file" in c for c in comm):
+        return hits
+    skip = test_lines(code)
+    block = False
+    for i, (c, cm) in enumerate(pairs):
+        if "ytheme-ok-begin" in cm: block = True
+        if "ytheme-ok-end" in cm: block = False; continue
+        if i in skip or not c.strip():
+            continue
+        ok = use_allow and (block or OK.search(cm) or (i > 0 and not code[i-1].strip() and OK.search(comm[i-1])))
+        found = []
+        if HEX.search(c) or HEXSHORT.search(c) or CSSFN.search(c) or COLCALL.search(c) or (HEXNUM.search(c) and COLWORD.search(c)):
+            found.append("colour")
+        if host:
+            if HOSTSIZE.search(c): found.append("size")
+            if HOSTRADIUS.search(c): found.append("radius")
+            if HOSTTIME.search(c): found.append("time")
+        else:
+            if JSONSIZE.search(c) or KITSIZE.search(c): found.append("size")
+            if JSONRADIUS.search(c): found.append("radius")
+            if JSONTIME.search(c): found.append("time")
+        for r in found:
+            if not ok:
+                hits.append((i + 1, r, c.strip()))
+    return hits
+
+
+def lint_json(path, text, use_allow):
+    hits = []
+    base = os.path.basename(path)
+    for i, line in enumerate(text.splitlines()):
+        if base == "port.json":
+            if re.search(r'"colour"\s*:\s*"#', line): hits.append((i + 1, "icon", line.strip()))
+            continue
+        if base == "yapfast-plugin.json":
+            # a colour setting's own default and its examples are the person's to change, not a theme's;
+            # prose and patterns only mention colours
+            if re.search(r'"(?:default|value|examples?|description|placeholder|pattern|label|about|title)"', line): continue
+        if HEX.search(line) or CSSFN.search(line) or HEXSHORT.search(line):
+            hits.append((i + 1, "colour", line.strip()))
+        if JSONSIZE.search(line): hits.append((i + 1, "size", line.strip()))
+        if JSONRADIUS.search(line): hits.append((i + 1, "radius", line.strip()))
+        if JSONTIME.search(line): hits.append((i + 1, "time", line.strip()))
+    return hits
+
+
+def lint_css(path, text):
+    hits = []
+    text = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
+    for i, line in enumerate(text.splitlines()):
+        if OK.search(line): continue
+        if HEX.search(line) or CSSFN.search(line): hits.append((i + 1, "colour", line.strip()))
+        if CSSRADIUS.search(line): hits.append((i + 1, "radius", line.strip()))
+        elif CSSSIZE.search(line): hits.append((i + 1, "size", line.strip()))
+        if CSSTIME.search(line): hits.append((i + 1, "time", line.strip()))
+    return hits
+
+
+def owner_of(path):
+    """(plugin folder name, the folder above it): the nearest folder upward that holds a yapfast-plugin.json."""
+    p = os.path.abspath(path)
+    d = os.path.dirname(p)
+    while d != os.path.dirname(d):
+        if os.path.isfile(os.path.join(d, "yapfast-plugin.json")):
+            return os.path.basename(d), os.path.dirname(d)
+        d = os.path.dirname(d)
+    return os.path.basename(os.path.dirname(p)), os.path.dirname(p)
+
+
+def walk(path):
+    if os.path.isfile(path):
+        yield path; return
+    for dp, dn, fn in os.walk(path):
+        dn[:] = sorted(d for d in dn if d not in SKIPDIRS or (d == "tests" and False))
+        for f in sorted(fn):
+            if f.endswith((".rs", ".css", ".json")) and f not in ("Cargo.lock",):
+                yield os.path.join(dp, f)
+
+
+def main(argv):
+    show = brief = False; only = {"colour", "size", "radius", "time"}; use_allow = True; paths = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help"):
+            for l in open(__file__).read().splitlines()[1:]:
+                if not l.startswith("#"): break
+                print(l[2:] if l.startswith("# ") else l[1:])
+            return 0
+        elif a == "--list": show = True
+        elif a == "--brief": brief = True
+        elif a == "--no-allow": use_allow = False
+        elif a == "--rule": i += 1; only = set(RULES) if argv[i] == "all" else set(argv[i].split(","))
+        elif a.startswith("-"): print(f"ytheme-lint: unknown option {a} (see --help)", file=sys.stderr); return 2
+        else: paths.append(a)
+        i += 1
+    if not paths: paths = ["."]
+    for p in paths:
+        if not os.path.exists(p): print(f"ytheme-lint: no such path {p}", file=sys.stderr); return 2
+    allow = load_allow() if use_allow else []
+    counts = {}; detail = []
+    seen = set()
+    for root in paths:
+        for f in walk(os.path.abspath(root)):
+            if f in seen: continue
+            seen.add(f)
+            if os.sep + "tests" + os.sep in f or f.endswith("/tests.rs"): continue
+            try: text = open(f, encoding="utf-8", errors="replace").read()
+            except OSError: continue
+            host = False
+            if f.endswith(".rs"): hits = lint_rust(f, text, host, use_allow)
+            elif f.endswith(".css"): hits = lint_css(f, text)
+            elif f.endswith(".json"):
+                if f.endswith("Cargo.json") or os.sep + "out" + os.sep in f or os.path.basename(f) in ("catalog.json",) or "/registry/" in f: continue
+                hits = lint_json(f, text, use_allow)
+            else: continue
+            name, rootdir = owner_of(f)
+            rel = os.path.relpath(f, rootdir)
+            for ln, rule, snippet in hits:
+                if rule not in only: continue
+                if use_allow and (allowed_by_file(rel, rule, allow) or allowed_by_file(f, rule, allow)): continue
+                counts.setdefault(name, dict.fromkeys(RULES, 0))[rule] += 1
+                detail.append((name, rel, ln, rule, snippet))
+    if show:
+        for name, rel, ln, rule, snip in detail:
+            print(f"{rel}:{ln}: {rule}: {snip[:110]}")
+        print()
+    total = dict.fromkeys(RULES, 0)
+    for c in counts.values():
+        for r, n in c.items(): total[r] += n
+    if brief:
+        if counts:
+            print("theme: " + ", ".join(f"{total[r]} {r}" for r in RULES if total[r] and r in only))
+        return 1 if counts else 0
+    for name in sorted(counts, key=lambda k: -sum(counts[k].values())):
+        c = counts[name]
+        print(f"{name}: " + ", ".join(f"{r} {c[r]}" for r in RULES if r in only))
+    print(f"{len(counts)} plugin(s) with hits: " + ", ".join(f"{r} {total[r]}" for r in RULES if r in only))
+    return 1 if counts else 0
+
+
+if __name__ == "__main__":   # importable by yport-lint
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,13 @@
+# What the sandbox patch is made for. `yplug setup` and scripts/pinned-tree.sh read this file.
+# Works with plugins-test.13 (Yapfast tester build 0.5.0-nightly.20261128.22.plugins-test.13).
+TEST_BUILD=plugins-test.13
+# The tester build's branch, on the contributor fork. This is the tree the sandbox is built from.
+BASE_URL=https://github.com/6gah/yapfast.git
+BASE_REF=wip/test13
+BASE_SHA=a9b6bfb221353d9d1a1a7da1fc70567127812c4a
+# desu's plugin system branch the tester build contains (every commit of it, two as cherry-picks).
+# The weekly CI job tries the patch against this branch's newest commit.
+DESU_URL=https://github.com/blockgameentity/yapfast.git
+DESU_REF=feat/plugins
+DESU_SHA=2c744f889ab0605be0e159f20b7ac8e2915795f0
+PATCH=patches/test13-sandbox-fixture.patch

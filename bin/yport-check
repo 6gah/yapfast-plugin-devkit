@@ -1,0 +1,182 @@
+#!/bin/bash
+# yport-check [--static] [--no-tests] [--no-theme] [--no-lint] [--build] [--yplug] [--entry FILE] PLUGIN_DIR...
+#   The checks for plugin folders, one summary line per plugin:
+#       greeter: ok  [lint: 1 note]
+#       search-link: FAIL static(setting key "Engine" breaks ^[a-z][a-z0-9_]{0,63}$); unit(1 failed: tests::parses)
+#   PLUGIN_DIR = a folder holding yapfast-plugin.json (your own, or any of the catalog's packages/NAME). Checks:
+#   - static: the manifest is there and is JSON, no JSON file in the folder repeats an object key, every setting key
+#     (also a list's field keys) matches ^[a-z][a-z0-9_]{0,63}$ and is unique, the module the manifest names exists
+#     and is not older than the source. port.json is only read when the folder has one (the catalog's packages do).
+#   - unit tests: `cargo test` natively (the host's own target) in the Cargo project of the plugin (rust/ or the
+#     folder itself). A plugin crate that is only a cdylib has nothing to test natively: add "rlib" to its crate-type.
+#   - theme lint (ytheme-lint): hard-coded colours, pixel sizes, radii and durations in the plugin's UI code. A note on
+#     the line ("ok  [theme: 2 colour, 1 size]"), never a failure, unless YPORT_THEME=fail. Allow with `// ytheme-ok why`.
+#   - text/UI lint (yport-lint, no build, about 1 s): Title Case menu rows and labels, internal notes in text a person
+#     reads, hard-coded colours, select options over 24 characters, pictures over 48 px, em dashes and AI phrasing. The
+#     findings that need a fix are listed under the line; never a failure unless YPORT_LINT=fail.
+#   --build builds the module into the folder first (`yplug build`), --yplug runs `yplug check` (builds, then the sandbox smoke
+#   run) and counts a FAIL there as a failure, --entry FILE runs the helper's `verify-entry` on a catalog registry entry (needs network and
+#   the sandbox helper: see `yplug setup`). --static = the manifest and file checks only.
+# Env: YPORT_KEEP=1 keeps the logs (path printed). YAPFAST_PLUGINS = the helper binary (default: the sandbox's).
+# Exit 1 if any plugin FAILs.
+set -uo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+ROOT=$(cd "$HERE/.." && pwd)
+tests=1; build=0; static=0; theme=1; lint=1; yplug=0; entry=""; dirs=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) awk 'NR>1 && /^#/{sub(/^# ?/,""); print; next} NR>1{exit}' "$0"; exit 0 ;;
+    --no-tests) tests=0 ;;
+    --no-theme) theme=0 ;;
+    --no-lint) lint=0 ;;
+    --build) build=1 ;;
+    --yplug) yplug=1 ;;
+    --entry) entry=$2; shift ;;
+    --static) static=1; tests=0; lint=0 ;;
+    *) dirs+=("$1") ;;
+  esac
+  shift
+done
+[ ${#dirs[@]} -gt 0 ] || { echo "usage: yport-check [--static] [--no-tests] [--build] [--yplug] PLUGIN_DIR...   (see --help)" >&2; exit 2; }
+
+state=$(python3 -I "$ROOT/lib/devkit.py" get state 2>/dev/null)
+if [ -z "${YAPFAST_PLUGINS:-}" ]; then
+  [ -x "$state/sandbox/current/yapfast-plugins" ] && YAPFAST_PLUGINS=$state/sandbox/current/yapfast-plugins
+fi
+export YAPFAST_PLUGINS="${YAPFAST_PLUGINS:-}"
+
+work=$(mktemp -d)
+[ -n "${YPORT_KEEP:-}" ] || trap 'rm -rf "$work"' EXIT
+[ -n "${YPORT_KEEP:-}" ] && echo "yport-check: logs in $work" >&2
+rc=0
+
+for d in "${dirs[@]}"; do
+  [ -d "$d" ] || { echo "$d: FAIL no such directory"; rc=1; continue; }
+  d=$(cd "$d" && pwd); n=$(basename "$d")
+  rep="$work/$n"; mkdir -p "$rep"; : > "$rep/problems"; : > "$rep/notes"
+
+  # build first (optional): `yplug build` leaves the module where the manifest names it
+  if [ $build = 1 ]; then
+    if ! "$HERE/yplug" build "$d" > "$rep/build.log" 2>&1; then
+      echo -e "build\tbuild failed: $(grep -m1 -E 'error|FAILED' "$rep/build.log" | cut -c1-110)" >> "$rep/problems"
+    fi
+  fi
+
+  # 1. static checks
+  YPORT_STATIC=$static python3 -I - "$d" > "$rep/static" <<'PY'
+import json, os, re, sys
+d = sys.argv[1]
+STATIC = os.environ.get("YPORT_STATIC") == "1"
+KEY = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+def no_dups(pairs):
+    seen = {}
+    for k, v in pairs:
+        if k in seen:
+            raise ValueError(f"duplicate key {k!r}")
+        seen[k] = v
+    return seen
+out = []
+manifest = os.path.join(d, "yapfast-plugin.json")
+if not os.path.isfile(manifest):
+    out.append("yapfast-plugin.json missing")
+for dp, dn, fn in os.walk(d):
+    dn[:] = [x for x in dn if x not in ("target", "node_modules", ".git")]
+    for f in fn:
+        if f.endswith(".json"):
+            p = os.path.join(dp, f)
+            try:
+                json.load(open(p), object_pairs_hook=no_dups)
+            except ValueError as e:
+                out.append(f"{os.path.relpath(p, d)}: {e}")
+try:
+    m = json.load(open(manifest))
+except Exception:
+    m = {}
+seen = set()
+def walk(items, where):
+    for s in items:
+        k = s.get("key")
+        if k is not None:
+            if not KEY.match(k):
+                out.append(f'setting key "{k}" breaks ^[a-z][a-z0-9_]{{0,63}}$')
+            if k in seen and where == "":
+                out.append(f'setting key "{k}" twice')
+            if where == "":
+                seen.add(k)
+        if isinstance(s.get("fields"), list):
+            walk(s["fields"], k or "?")
+walk(m.get("settings", []), "")
+for need in ("id", "name", "version", "api"):
+    if m and need not in m:
+        out.append(f'manifest has no "{need}"')
+wasm = os.path.join(d, m.get("wasm", "plugin.wasm"))
+srcs = []
+for sd in ("src", os.path.join("rust", "src")):
+    srcs += [os.path.join(dp, f) for dp, _, fn in os.walk(os.path.join(d, sd)) for f in fn]
+if not STATIC:
+    if not os.path.isfile(wasm):
+        out.append(f"{m.get('wasm', 'plugin.wasm')} missing (build it: `sh rust/build.sh`, or --build)")
+    elif srcs and max(os.path.getmtime(s) for s in srcs) > os.path.getmtime(wasm) + 1:
+        out.append(f"{m.get('wasm', 'plugin.wasm')} is older than the source (--build)")
+for o in out:
+    print(f"static\t{o}")
+PY
+  cat "$rep/static" >> "$rep/problems"
+
+  # 2. native unit tests
+  if [ $tests = 1 ]; then
+    cdir=""
+    for c in "$d/rust" "$d"; do [ -f "$c/Cargo.toml" ] && { cdir=$c; break; }; done
+    if [ -n "$cdir" ]; then
+      triple=$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')
+      if [ -z "$triple" ]; then echo -e "unit\tunit(rustc not found)" >> "$rep/problems"
+      else
+        if (cd "$cdir" && CARGO_TARGET_DIR="${YPORT_TEST_TARGET:-$state/test-target/$n}" cargo test --no-fail-fast --target "$triple" > "$rep/unit.log" 2>&1); then :
+        else
+          failed=$(grep -E '^test .* \.\.\. FAILED' "$rep/unit.log" | sed -E 's/^test (\S+) .*/\1/' | head -3 | paste -sd, -)
+          if [ -n "$failed" ]; then echo -e "unit\tunit($(grep -cE '^test .* \.\.\. FAILED' "$rep/unit.log") failed: ${failed//,/, })" >> "$rep/problems"
+          else echo -e "unit\tunit(didn't build/run: $(grep -m1 -E '^error' "$rep/unit.log" | cut -c1-110))" >> "$rep/problems"; fi
+        fi
+      fi
+    fi
+  fi
+
+  # 3. the helper's verify-entry on a catalog entry (optional)
+  if [ -n "$entry" ]; then
+    if [ -z "$YAPFAST_PLUGINS" ]; then echo -e "verify\tverify-entry(no helper: run \`yplug setup\`, or set YAPFAST_PLUGINS)" >> "$rep/problems"
+    else
+      ans=$("$YAPFAST_PLUGINS" verify-entry "$entry" 2>&1 || true)
+      case "$ans" in *'"kind":"verified"'*) ;; *) echo -e "verify\tverify-entry($(echo "$ans" | head -1 | cut -c1-120))" >> "$rep/problems" ;; esac
+    fi
+  fi
+
+  # 4. the sandbox smoke run (optional)
+  if [ $yplug = 1 ]; then
+    if "$HERE/yplug" check "$d" > "$rep/yplug.log" 2>&1; then :
+    else echo -e "yplug\typlug($(grep -m1 -E 'FAIL|sandbox crashed|wasm build failed|no sandbox|no module' "$rep/yplug.log" | cut -c1-110))" >> "$rep/problems"; fi
+  fi
+
+  # 5. theme lint: hard-coded look (a note, or a failure with YPORT_THEME=fail)
+  if [ $theme = 1 ] && [ -x "$HERE/ytheme-lint" ]; then
+    t=$("$HERE/ytheme-lint" --brief "$d" 2>/dev/null)
+    if [ -n "$t" ]; then
+      if [ "${YPORT_THEME:-}" = fail ]; then echo -e "theme\t$t" >> "$rep/problems"; else echo -e "theme\t$t" >> "$rep/notes"; fi
+    fi
+  fi
+
+  # 6. text/UI lint: counts as a note, the `fix` findings listed under the line
+  if [ $lint = 1 ] && [ -x "$HERE/yport-lint" ]; then
+    b=$("$HERE/yport-lint" --brief "$d" 2>/dev/null)
+    if [ -n "$b" ]; then
+      "$HERE/yport-lint" --fix-only "$d" 2>/dev/null | head -8 | sed 's/^/    /' > "$rep/lint.out"
+      if [ "${YPORT_LINT:-}" = fail ]; then echo -e "lint\t$b" >> "$rep/problems"; else echo -e "lint\t$b" >> "$rep/notes"; fi
+    fi
+  fi
+
+  # summary: one line per plugin
+  mine=$(cut -f2- "$rep/problems" | paste -sd';' - | sed 's/;/; /g')
+  note=$(cut -f2- "$rep/notes" | paste -sd';' - | sed 's/;/; /g')
+  if [ -z "$mine" ]; then echo "$n: ok${note:+  [$note]}"; else echo "$n: FAIL $mine"; rc=1; fi
+  [ -s "$rep/lint.out" ] && cat "$rep/lint.out"
+done
+exit $rc

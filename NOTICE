@@ -1,0 +1,8 @@
+yapfast-plugin-devkit, GPL-3.0-or-later (see LICENSE).
+
+Parts that come from, or are made to patch, other GPL-3.0-or-later code:
+- examples/greeter/rust/pdk/: yapfast-pdk, copied unchanged from the pdk/template/rust folder of
+  https://github.com/blockgameentity/yapfast (branch feat/plugins), as `cargo generate` would copy it.
+- patches/*.patch and sandbox/yplug.rs: written against Yapfast (https://github.com/yapfast/yapfast, wiredtenshi) and
+  only useful applied to its source.
+- lib/portkit_reader.py: the settings reader cut from the author's own port-kit.

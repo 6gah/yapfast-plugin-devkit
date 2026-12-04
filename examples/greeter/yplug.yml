@@ -1,0 +1,7 @@
+# yplug scenario: yplug check . | yplug watch .
+room: general
+steps:
+  - command: {name: hello, args: "name=Ada"}
+  - assert: {ui_added_contains: "Hello, Ada", no_fault: true}
+  - disable
+  - assert: {no_leftovers: true}
